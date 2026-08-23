@@ -41,6 +41,7 @@ type FileMetadata struct {
 	StalenessScore   float64      `json:"staleness_score"`    // 0.0 (fresh/protected) to 1.0 (extremely stale) (Phase 3)
 	IsSystem         bool         `json:"is_system"`          // True if file resides in OS system paths
 	Category         FileCategory `json:"category"`           // File category (user, system_protected, system_log, crash_dump, temp, system_cache)
+	IsHardlink       bool         `json:"is_hardlink"`        // True if this entry is a hardlink twin sharing an Inode
 	LastScannedAt    time.Time    `json:"last_scanned_at"`     // Timestamp of the scan that recorded this entry
 }
 
@@ -59,7 +60,9 @@ type DuplicateGroup struct {
 	ContentHash    string         `json:"content_hash"`    // SHA-256 hexadecimal digest
 	FileSize       int64          `json:"file_size"`       // Size of each individual file in bytes
 	DuplicateCount int            `json:"duplicate_count"` // Number of identical copies (>= 2)
-	WastedBytes    int64          `json:"wasted_bytes"`    // Total reclaimable storage: (DuplicateCount - 1) * FileSize
+	HardlinkCount  int            `json:"hardlink_count"`  // Number of hardlink twins in group
+	HasHardlinks   bool           `json:"has_hardlinks"`   // True if cluster contains hardlink twins
+	WastedBytes    int64          `json:"wasted_bytes"`    // Total reclaimable storage: (UniqueInodes - 1) * FileSize
 	Files          []FileMetadata `json:"files"`           // List of file entries in this duplicate cluster
 }
 
@@ -113,6 +116,7 @@ type DirectoryBrowseItem struct {
 	IsSystem       bool         `json:"is_system"`
 	StalenessScore float64      `json:"staleness_score,omitempty"`
 	IsDuplicate    bool         `json:"is_duplicate,omitempty"`
+	IsHardlink     bool         `json:"is_hardlink,omitempty"`
 }
 
 // DirectoryBrowseResponse represents the contents of a directory level (Fix 6).

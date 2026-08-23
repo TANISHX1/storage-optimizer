@@ -790,12 +790,16 @@ class StorageApp {
     container.innerHTML = this.duplicates.map((group) => {
       const wasted = group.wasted_bytes || 0;
       const hashStr = group.content_hash || group.hash || '';
+      const hasHardlinks = group.has_hardlinks || (group.hardlink_count > 0);
+      const hardlinkBadge = hasHardlinks ? `<span class="badge badge-hardlink" style="margin-left: 8px;" title="${group.hardlink_count} file(s) in this cluster share physical disk blocks">🔗 ${group.hardlink_count} Hardlink(s)</span>` : '';
+
       return `
         <div class="duplicate-cluster-card">
           <div class="cluster-header">
             <div class="cluster-hash">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
               <span>SHA-256: ${hashStr ? hashStr.substring(0, 16) + '...' : 'Unknown'}</span>
+              ${hardlinkBadge}
             </div>
             <div class="cluster-meta">
               <span>${group.files.length} Copies</span> • <span class="text-amber">${this.formatBytes(wasted)} Reclaimable</span>
@@ -804,12 +808,25 @@ class StorageApp {
           <div class="cluster-files-list">
             ${group.files.map((file, fileIdx) => {
               const isFirst = fileIdx === 0;
+              const isHardlink = file.is_hardlink;
+              let badgeHtml = '';
+              if (isHardlink) {
+                badgeHtml = `<span class="badge badge-hardlink" title="Inode ${file.inode || ''}: Shares physical disk blocks (0B extra space used)">🔗 Hardlink Twin (0B Wasted)</span>`;
+              } else if (isFirst) {
+                badgeHtml = `<span class="badge badge-green">Original (Keep)</span>`;
+              } else {
+                badgeHtml = `<span class="badge badge-amber">Duplicate Copy</span>`;
+              }
+
+              // Hardlinks are unchecked by default to prevent accidental deletion of shared inode files
+              const isChecked = !isFirst && !isHardlink;
+
               return `
-                <div class="duplicate-item-row ${isFirst ? 'is-original' : ''}">
-                  <input type="checkbox" class="dup-checkbox" data-id="${file.id}" data-path="${file.path}" data-size="${file.size}" ${!isFirst ? 'checked' : ''} onchange="app.updateDuplicateActionButtons()">
+                <div class="duplicate-item-row ${isFirst ? 'is-original' : ''} ${isHardlink ? 'is-hardlink-row' : ''}">
+                  <input type="checkbox" class="dup-checkbox" data-id="${file.id}" data-path="${file.path}" data-size="${file.size}" data-hardlink="${isHardlink ? 'true' : 'false'}" ${isChecked ? 'checked' : ''} onchange="app.updateDuplicateActionButtons()">
                   <span class="path-cell" title="${file.path}">${file.path}</span>
                   <span class="size-cell">${this.formatBytes(file.size)}</span>
-                  ${isFirst ? '<span class="badge badge-green">Original (Keep)</span>' : '<span class="badge badge-amber">Duplicate Copy</span>'}
+                  ${badgeHtml}
                 </div>
               `;
             }).join('')}
@@ -834,10 +851,11 @@ class StorageApp {
   selectDuplicateCopies() {
     document.querySelectorAll('.dup-checkbox').forEach((cb) => {
       const isOriginal = cb.closest('.duplicate-item-row').classList.contains('is-original');
-      cb.checked = !isOriginal;
+      const isHardlink = cb.getAttribute('data-hardlink') === 'true';
+      cb.checked = !isOriginal && !isHardlink;
     });
     this.updateDuplicateActionButtons();
-    this.showToast('Selected all redundant duplicate copies.', 'info');
+    this.showToast('Selected redundant duplicate copies (hardlinks excluded).', 'info');
   }
 
   renderStaleTable() {

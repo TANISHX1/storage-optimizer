@@ -938,6 +938,7 @@ body {
 .badge-rose   { background: rgba(255, 69, 58, 0.15); color: var(--apple-red); border-color: rgba(255, 69, 58, 0.25); }
 .badge-mint   { background: rgba(99, 230, 226, 0.15); color: var(--apple-mint); border-color: rgba(99, 230, 226, 0.25); }
 .badge-blue   { background: rgba(10, 132, 255, 0.15); color: var(--apple-blue); border-color: rgba(10, 132, 255, 0.25); }
+.badge-hardlink { background: rgba(191, 90, 242, 0.2); color: #d8b4fe; border-color: rgba(191, 90, 242, 0.35); font-family: var(--font-mono); font-size: 0.69rem; }
 .badge-unscanned { background: rgba(255, 255, 255, 0.05); color: rgba(255, 255, 255, 0.35); border: 1px dashed rgba(255, 255, 255, 0.15); }
 
 tr.dir-unscanned {

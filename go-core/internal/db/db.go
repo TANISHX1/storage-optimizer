@@ -782,10 +782,10 @@ func (d *DB) GetDuplicateGroupsPaginated(ctx context.Context, page int, limit in
 	}
 	offset := (page - 1) * limit
 
-	// Step 1: Query aggregate stats for all duplicate clusters
+	// Step 1: Query aggregate stats for all duplicate clusters (accounting for hardlinks via DISTINCT inode/id)
 	statsQuery := `
 	SELECT COUNT(*), COALESCE(SUM(wasted), 0), COALESCE(SUM(copies), 0) FROM (
-		SELECT (COUNT(*) - 1) * size as wasted, COUNT(*) as copies
+		SELECT (COUNT(DISTINCT CASE WHEN inode > 0 THEN inode ELSE id END) - 1) * size as wasted, COUNT(*) as copies
 		FROM files
 		WHERE duplicate_group_id IS NOT NULL AND duplicate_group_id != ''
 		GROUP BY duplicate_group_id, size
@@ -802,7 +802,7 @@ func (d *DB) GetDuplicateGroupsPaginated(ctx context.Context, page int, limit in
 
 	// Step 2: Fetch the page of duplicate group identifiers (limit & offset)
 	pageQuery := `
-	SELECT duplicate_group_id, size, COUNT(*) as count, (COUNT(*) - 1) * size as wasted
+	SELECT duplicate_group_id, size, COUNT(*) as count, (COUNT(DISTINCT CASE WHEN inode > 0 THEN inode ELSE id END) - 1) * size as wasted
 	FROM files
 	WHERE duplicate_group_id IS NOT NULL AND duplicate_group_id != ''
 	GROUP BY duplicate_group_id, size
@@ -822,6 +822,9 @@ func (d *DB) GetDuplicateGroupsPaginated(ctx context.Context, page int, limit in
 		var g models.DuplicateGroup
 		if err := rows.Scan(&g.ContentHash, &g.FileSize, &g.DuplicateCount, &g.WastedBytes); err != nil {
 			return nil, 0, 0, 0, fmt.Errorf("failed to scan duplicate group row: %w", err)
+		}
+		if g.WastedBytes < 0 {
+			g.WastedBytes = 0
 		}
 		g.Files = make([]models.FileMetadata, 0, g.DuplicateCount)
 		groupIDs = append(groupIDs, g.ContentHash)
@@ -893,10 +896,27 @@ func (d *DB) GetDuplicateGroupsPaginated(ctx context.Context, page int, limit in
 		}
 	}
 
-	// Reconstruct ordered slice matching groupIDs order
+	// Reconstruct ordered slice matching groupIDs order & tag hardlink twins
 	groups = make([]models.DuplicateGroup, 0, len(groupIDs))
 	for _, id := range groupIDs {
 		if g, ok := groupMap[id]; ok {
+			seenInodes := make(map[uint64]bool)
+			hardlinkCount := 0
+
+			for i := range g.Files {
+				file := &g.Files[i]
+				if file.Inode > 0 {
+					if seenInodes[file.Inode] {
+						file.IsHardlink = true
+						hardlinkCount++
+					} else {
+						seenInodes[file.Inode] = true
+					}
+				}
+			}
+
+			g.HardlinkCount = hardlinkCount
+			g.HasHardlinks = hardlinkCount > 0
 			groups = append(groups, *g)
 		}
 	}

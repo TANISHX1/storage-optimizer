@@ -327,11 +327,11 @@ func (d *DB) startBatchWriter() {
 
 ---
 
-## 5. Two-Pass Deduplication Engine (`internal/dedup`)
+## 5. Multi-Pass Deduplication Engine (`internal/dedup`)
 
 Deduplication computes cryptographic hashes only when strictly necessary, minimizing disk I/O.
 
-### 5.1 Two-Pass Algorithm Flowchart
+### 5.1 Multi-Pass Algorithm Flowchart
 
 ```
                       [ Start Deduplication ]
@@ -344,12 +344,12 @@ Deduplication computes cryptographic hashes only when strictly necessary, minimi
                                  │
                  ┌───────────────┴───────────────┐
                  ▼                               ▼
-       [ Unique Size Files ]           [ Size Collision Groups ]
+       [ Unique Size Files ]           [ Size Collision Candidates ]
          (80-90% of files)             (Candidate Duplicate Files)
                  │                               │
                  ▼                               ▼
-        [ Skip Hashing ]               [ Pass 2: Streaming Hash ]
-        (Zero I/O Cost)                Read in 64 KB Chunk Buffers
+        [ Skip Hashing ]               [ Pass 1.5: 4 KB Partial Hash ]
+        (Zero I/O Cost)                Read max 4 KB (io.LimitReader)
                                        io.CopyBuffer(hasher, file, buf)
                                                  │
                                                  ▼

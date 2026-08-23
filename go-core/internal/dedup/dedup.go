@@ -96,7 +96,17 @@ func (e *Engine) Execute(ctx context.Context) (*models.DedupReport, error) {
 	}
 
 	// ------------------------------------------------------------------------
-	// PASS 2: Parallel Streaming SHA-256 Hashing
+	// PASS 1.5: Fast 4 KB Partial Hash Pre-Filter (Eliminates non-duplicates without full file read)
+	// ------------------------------------------------------------------------
+	if len(filesToHash) > 1 {
+		filtered, err := e.filterCandidatesWithPartialHash(ctx, filesToHash)
+		if err == nil {
+			filesToHash = filtered
+		}
+	}
+
+	// ------------------------------------------------------------------------
+	// PASS 2: Parallel Streaming Full SHA-256 Hashing
 	// ------------------------------------------------------------------------
 	if len(filesToHash) > 0 {
 		if err := e.hashCandidates(ctx, filesToHash); err != nil {
@@ -288,3 +298,94 @@ func computeStreamingSHA256(filePath string, buffer []byte) (string, error) {
 
 	return hex.EncodeToString(hasher.Sum(nil)), nil
 }
+
+type partialHashResult struct {
+	file        models.FileMetadata
+	partialHash string
+	err         error
+}
+
+// filterCandidatesWithPartialHash reads only the first 4 KB of candidate files,
+// eliminating non-matching candidates before running expensive full SHA-256 hashing.
+func (e *Engine) filterCandidatesWithPartialHash(ctx context.Context, files []models.FileMetadata) ([]models.FileMetadata, error) {
+	if len(files) <= 1 {
+		return files, nil
+	}
+
+	jobsChan := make(chan models.FileMetadata, len(files))
+	resultsChan := make(chan partialHashResult, len(files))
+
+	var wg sync.WaitGroup
+	numWorkers := e.config.NumWorkers
+
+	for w := 0; w < numWorkers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case file, ok := <-jobsChan:
+					if !ok {
+						return
+					}
+					pHash, err := computePartialHash(file.Path)
+					select {
+					case resultsChan <- partialHashResult{file: file, partialHash: pHash, err: err}:
+					case <-ctx.Done():
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	for _, f := range files {
+		jobsChan <- f
+	}
+	close(jobsChan)
+
+	wg.Wait()
+	close(resultsChan)
+
+	type bucketKey struct {
+		size  int64
+		pHash string
+	}
+	buckets := make(map[bucketKey][]models.FileMetadata)
+
+	for res := range resultsChan {
+		if res.err != nil || res.partialHash == "" {
+			continue
+		}
+		key := bucketKey{size: res.file.Size, pHash: res.partialHash}
+		buckets[key] = append(buckets[key], res.file)
+	}
+
+	var survived []models.FileMetadata
+	for _, group := range buckets {
+		if len(group) > 1 {
+			survived = append(survived, group...)
+		}
+	}
+
+	return survived, nil
+}
+
+// computePartialHash reads only up to 4096 bytes (4 KB) from the beginning of a file and computes its SHA-256 digest.
+func computePartialHash(filePath string) (string, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, io.LimitReader(f, 4096)); err != nil {
+		return "", err
+	}
+
+	return hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
