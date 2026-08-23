@@ -1,5 +1,5 @@
 // ==========================================================================
-// Intelligent Storage Optimizer — macOS HIG Application Controller
+// Dentry — Intelligent Dentry — macOS HIG Application Controller
 // Communicates with Go Core REST API (http://127.0.0.1:8080/api/v1)
 // & Native Wails v2 Runtime Bindings (window.go.main.App)
 // ==========================================================================
@@ -228,7 +228,7 @@ class StorageApp {
     } catch (err) {
       if (dot) dot.className = 'status-indicator-dot';
       if (title) title.innerText = 'Core Disconnected';
-      if (sub) sub.innerText = 'Start ./bin/storage-optimizer serve';
+      if (sub) sub.innerText = 'Start ./bin/dentry serve';
     }
   }
 

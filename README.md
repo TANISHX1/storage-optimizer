@@ -1,4 +1,4 @@
-# Intelligent Storage Optimizer (Linux)
+# Dentry — Intelligent Dentry (Linux)
 
 A high-performance, concurrency-safe desktop systems tool for Linux that concurrently scans filesystem hierarchies, indexes metadata locally with SQLite, classifies system vs user assets, detects duplicates and stale files, forecasts disk usage growth, and executes human-confirmed cleanup actions safely.
 
@@ -151,7 +151,7 @@ storage-optimizer/
 ```bash
 # 1. Build Go Systems Core CLI
 cd go-core
-go build -o bin/storage-optimizer cmd/storage-optimizer/main.go
+go build -o bin/dentry cmd/storage-optimizer/main.go
 
 # 2. Build Frontend Distribution
 cd ../gui/frontend
@@ -162,31 +162,31 @@ npm install && npm run build
 
 ```bash
 # Scan and index a directory hierarchy (with incremental sync & pruning)
-./bin/storage-optimizer scan /path/to/scan --workers 16
+./bin/dentry scan /path/to/scan --workers 16
 
 # Find duplicate files and calculate wasted disk space
-./bin/storage-optimizer duplicates --limit 50
+./bin/dentry duplicates --limit 50
 
 # List stale and inactive files untouched for N days
-./bin/storage-optimizer stale --days 60 --limit 100
+./bin/dentry stale --days 60 --limit 100
 
 # View historical scan snapshots
-./bin/storage-optimizer snapshots
+./bin/dentry snapshots
 
 # Start local HTTP REST API server and web UI
-./bin/storage-optimizer serve --port 8080
+./bin/dentry serve --port 8080
 
 # Move files to FreeDesktop XDG Trash (~/.local/share/Trash/)
-./bin/storage-optimizer delete --ids 101,102 --mode trash
+./bin/dentry delete --ids 101,102 --mode trash
 
 # Permanently delete files (with audit logging)
-./bin/storage-optimizer delete --ids 103 --mode permanent
+./bin/dentry delete --ids 103 --mode permanent
 
 # Restore a previously trashed file
-./bin/storage-optimizer restore --id 1
+./bin/dentry restore --id 1
 
 # View immutable audit trail of past cleanup actions
-./bin/storage-optimizer actions --limit 50
+./bin/dentry actions --limit 50
 ```
 
 ---

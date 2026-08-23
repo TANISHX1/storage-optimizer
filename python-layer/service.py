@@ -33,7 +33,7 @@ MONITORED_ROOT = "/home/vanshpratapsinghjadon/Desktop/storage-optimizer"
 # =========================================================
 
 app = FastAPI(
-    title="Storage Optimizer ML Service",
+    title="Dentry ML Service",
     description="Adaptive Python ML forecasting and smart recommendation service.",
     version="2.1.0",
 )
@@ -145,7 +145,7 @@ def build_forecast(
 @app.get("/")
 def root():
     return {
-        "service": "storage-optimizer-ml",
+        "service": "dentry-ml",
         "status": "running",
         "version": "2.1.0",
         "go_core": GO_CORE_URL,
@@ -166,7 +166,7 @@ def health():
         go_health = provider.health()
         snapshots = provider.get_snapshots(limit=10)
         return {
-            "service": "storage-optimizer-ml",
+            "service": "dentry-ml",
             "status": "healthy",
             "version": "2.1.0",
             "go_core": go_health,
@@ -176,7 +176,7 @@ def health():
         raise HTTPException(
             status_code=503,
             detail={
-                "service": "storage-optimizer-ml",
+                "service": "dentry-ml",
                 "status": "unhealthy",
                 "go_core": "unavailable",
                 "error": str(exc),
@@ -517,7 +517,7 @@ def analysis(
             }
 
         return {
-            "service": "storage-optimizer-ml",
+            "service": "dentry-ml",
             "version": "2.1.0",
             "root": root or (latest_snap.root_path if latest_snap else None),
             "current": {

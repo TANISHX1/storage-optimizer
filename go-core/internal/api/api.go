@@ -13,12 +13,12 @@ import (
 	"sync"
 	"time"
 
-	"storage-optimizer/go-core/internal/action"
-	"storage-optimizer/go-core/internal/db"
-	"storage-optimizer/go-core/internal/dedup"
-	"storage-optimizer/go-core/internal/models"
-	"storage-optimizer/go-core/internal/scanner"
-	"storage-optimizer/go-core/internal/stale"
+	"dentry/go-core/internal/action"
+	"dentry/go-core/internal/db"
+	"dentry/go-core/internal/dedup"
+	"dentry/go-core/internal/models"
+	"dentry/go-core/internal/scanner"
+	"dentry/go-core/internal/stale"
 )
 
 // ============================================================================
@@ -137,8 +137,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 		"../gui/frontend/dist",
 		"gui/frontend",
 		"../gui/frontend",
-		"/home/blazex/Documents/git/storage-optimizer/gui/frontend/dist",
-		"/home/blazex/Documents/git/storage-optimizer/gui/frontend",
+		"/home/blazex/Documents/git/dentry/gui/frontend/dist",
+		"/home/blazex/Documents/git/dentry/gui/frontend",
 	}
 
 	for _, dir := range guiCandidates {

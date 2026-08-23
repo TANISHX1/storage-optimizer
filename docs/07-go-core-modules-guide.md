@@ -1,6 +1,6 @@
 # 07 — Go Core Modules Guide & Systems Engineering Reference
 
-This document is an exhaustive, module-by-module technical reference and learning guide for the **Go Systems Core** (`go-core/`) of the Intelligent Storage Optimizer. 
+This document is an exhaustive, module-by-module technical reference and learning guide for the **Go Systems Core** (`go-core/`) of the Dentry — Intelligent Dentry. 
 
 It is designed for systems engineers, developers, and learners who want to understand every algorithm, POSIX syscall, concurrency pattern, data structure, and safety mechanism in the project.
 
@@ -516,28 +516,28 @@ The CLI entrypoint in `main.go` parses terminal commands and orchestrates execut
 
 ```bash
 # Scan a directory tree with 16 parallel worker goroutines
-storage-optimizer scan /home/user/Projects --workers 16
+dentry scan /home/user/Projects --workers 16
 
 # Find duplicate files and compute wasted space
-storage-optimizer duplicates --limit 25
+dentry duplicates --limit 25
 
 # Identify stale files untouched for 90+ days
-storage-optimizer stale --days 90 --limit 50
+dentry stale --days 90 --limit 50
 
 # View historical time-series snapshots
-storage-optimizer snapshots
+dentry snapshots
 
 # Launch local HTTP REST API server on port 8080
-storage-optimizer serve --port 8080
+dentry serve --port 8080
 
 # Move files to FreeDesktop XDG Trash
-storage-optimizer delete --ids 104,105 --mode trash
+dentry delete --ids 104,105 --mode trash
 
 # Restore a trashed file back to its original location
-storage-optimizer restore --id 1
+dentry restore --id 1
 
 # View immutable audit log of cleanup actions
-storage-optimizer actions
+dentry actions
 ```
 
 ### Signal Handling & Graceful Drain

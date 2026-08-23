@@ -4,7 +4,7 @@
 
 Modern developer workstations, servers, and build environments suffer from unmonitored disk storage bloat. Heavy dependencies (`node_modules`, `vendor/`, `venv/`), duplicate assets, unrotated logs (`/var/log`), core dumps (`/var/crash`), and stale temporary files (`/tmp`) silently consume gigabytes of valuable drive capacity.
 
-The **Intelligent Storage Optimizer** is a high-performance, concurrency-safe systems tool built in Go for Linux that:
+The **Dentry — Intelligent Dentry** is a high-performance, concurrency-safe systems tool built in Go for Linux that:
 1. **Concurrently indexes filesystem hierarchies** without kernel resource exhaustion using bounded worker pools.
 2. **Classifies files into system and user categories** (`system_protected`, `system_log`, `crash_dump`, `temp`, `system_cache`, `user`) to protect critical OS assets while highlighting cleanable junk.
 3. **Identifies exact duplicates** using an I/O-optimized two-pass algorithm (size buckets $\rightarrow$ streaming SHA-256 in 64 KB buffers).
@@ -76,5 +76,5 @@ storage-optimizer/
 - **Wails v2 Architecture**: Links directly to the Linux host's native `webkit2gtk` library (`webkit2gtk-4.1`).
 - **Memory & Binary Footprint**: The compiled 64-bit ELF executable is only **8.3 MB** and consumes only ~30-40 MB of RAM at runtime.
 - **Embedded Assets**: Frontend HTML/CSS/JS assets are compiled into static distributions and directly embedded into the Go binary at compile time via `//go:embed all:frontend/dist`.
-- **Dual-Mode Operation**: The same UI can be run as a native desktop window (`wails dev` / `wails build`) or served directly over HTTP (`storage-optimizer serve --port 8080`) for headless/remote server visualization.
+- **Dual-Mode Operation**: The same UI can be run as a native desktop window (`wails dev` / `wails build`) or served directly over HTTP (`dentry serve --port 8080`) for headless/remote server visualization.
 

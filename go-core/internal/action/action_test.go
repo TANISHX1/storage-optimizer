@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"storage-optimizer/go-core/internal/db"
-	"storage-optimizer/go-core/internal/models"
+	"dentry/go-core/internal/db"
+	"dentry/go-core/internal/models"
 )
 
 func setupTestActionDB(t *testing.T) (*db.DB, string, string) {
@@ -70,7 +70,7 @@ func TestActionTrashAndRestore(t *testing.T) {
 
 	// Create test file on disk
 	userFile := filepath.Join(tempDir, "my_document.txt")
-	fileContent := []byte("Antigravity Storage Optimizer Safe Trash Test")
+	fileContent := []byte("Antigravity Dentry Safe Trash Test")
 	if err := os.WriteFile(userFile, fileContent, 0644); err != nil {
 		t.Fatalf("failed to create test file: %v", err)
 	}

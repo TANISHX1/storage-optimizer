@@ -1,6 +1,6 @@
 # 06 — Operations & CLI Reference
 
-This document provides instructions on building, running, testing, and troubleshooting the Storage Optimizer core and its HTTP REST API service.
+This document provides instructions on building, running, testing, and troubleshooting the Dentry core and its HTTP REST API service.
 
 ---
 
@@ -12,8 +12,8 @@ This document provides instructions on building, running, testing, and troublesh
 
 ### Build Command
 ```bash
-cd /home/blazex/Documents/git/storage-optimizer/go-core
-go build -o bin/storage-optimizer cmd/storage-optimizer/main.go
+cd /home/blazex/Documents/git/dentry/go-core
+go build -o bin/dentry cmd/storage-optimizer/main.go
 ```
 
 The compiled binary will be placed at `go-core/bin/storage-optimizer`.
@@ -27,10 +27,10 @@ Starts the high-performance local HTTP server on `127.0.0.1:8080` (or custom por
 
 ```bash
 # Start API server on default port 8080
-./bin/storage-optimizer serve
+./bin/dentry serve
 
 # Start API server on custom port 8085 with custom database
-./bin/storage-optimizer serve --port 8085 --db ../data/optimizer.db
+./bin/dentry serve --port 8085 --db ../data/optimizer.db
 ```
 
 #### API Curl Quick Reference:
@@ -66,13 +66,13 @@ Recursively traverses filesystem paths using bounded worker pools, extracts Linu
 
 ```bash
 # Scan a directory with default worker count (runtime.NumCPU)
-./bin/storage-optimizer scan /path/to/directory
+./bin/dentry scan /path/to/directory
 
 # Scan with 16 workers and a custom SQLite database location
-./bin/storage-optimizer scan /home/user/projects --workers 16 --db ../data/optimizer.db
+./bin/dentry scan /home/user/projects --workers 16 --db ../data/optimizer.db
 
 # Incremental scan (automatically purges deleted files and updates modified ones)
-./bin/storage-optimizer scan /home/blazex/Documents/git/seat-allocation-sys
+./bin/dentry scan /home/blazex/Documents/git/seat-allocation-sys
 ```
 
 #### Real-World Benchmark Performance:
@@ -97,10 +97,10 @@ Recursively traverses filesystem paths using bounded worker pools, extracts Linu
 Executes an I/O-optimized two-pass deduplication algorithm (Size Bucketing $\rightarrow$ Streaming SHA-256 in 64 KB buffers):
 
 ```bash
-./bin/storage-optimizer duplicates
+./bin/dentry duplicates
 
 # Force full re-hashing of candidate files
-./bin/storage-optimizer duplicates --full
+./bin/dentry duplicates --full
 ```
 
 ---
@@ -110,10 +110,10 @@ Ranks inactive files based on exponential age decay, access/modification dynamic
 
 ```bash
 # Find files untouched for 60+ days
-./bin/storage-optimizer stale --days 60
+./bin/dentry stale --days 60
 
 # Inspect top 100 stale candidates with a minimum score of 0.40
-./bin/storage-optimizer stale --days 30 --min-score 0.40 --limit 100
+./bin/dentry stale --days 30 --min-score 0.40 --limit 100
 ```
 
 ---
@@ -122,7 +122,7 @@ Ranks inactive files based on exponential age decay, access/modification dynamic
 Displays historical scan snapshots recorded across scan runs:
 
 ```bash
-./bin/storage-optimizer snapshots
+./bin/dentry snapshots
 ```
 
 ---
@@ -132,10 +132,10 @@ Executes user-confirmed cleanup actions with strict pre-mutation safety gating (
 
 ```bash
 # Move files to FreeDesktop.org OS Native Trash (Default & Recommended)
-./bin/storage-optimizer delete --ids 104,105 --mode trash
+./bin/dentry delete --ids 104,105 --mode trash
 
 # Permanently destroy files (logs audit record before os.Remove)
-./bin/storage-optimizer delete --ids 106 --mode permanent
+./bin/dentry delete --ids 106 --mode permanent
 ```
 
 ---
@@ -145,7 +145,7 @@ Restores a previously trashed file back to its original filesystem path and re-i
 
 ```bash
 # Restore file associated with Action Log #1
-./bin/storage-optimizer restore --id 1
+./bin/dentry restore --id 1
 ```
 
 ---
@@ -154,8 +154,8 @@ Restores a previously trashed file back to its original filesystem path and re-i
 Displays an immutable audit log of all cleanup operations performed by the engine:
 
 ```bash
-./bin/storage-optimizer actions
-./bin/storage-optimizer actions --limit 50
+./bin/dentry actions
+./bin/dentry actions --limit 50
 ```
 
 ---
@@ -185,7 +185,7 @@ sqlite3 data/optimizer.db "SELECT id, datetime(scanned_at, 'unixepoch'), root_pa
 ### 4.1 Running the Built-in Web Dashboard
 The Go core binary embeds the production GUI and serves it over HTTP:
 ```bash
-./bin/storage-optimizer serve --port 8080
+./bin/dentry serve --port 8080
 ```
 Open **`http://127.0.0.1:8080/`** in any web browser.
 
@@ -193,7 +193,7 @@ Open **`http://127.0.0.1:8080/`** in any web browser.
 To launch the native Linux desktop window:
 ```bash
 # Launch pre-compiled native desktop binary:
-./gui/build/bin/storage-optimizer-gui
+./gui/build/bin/dentry-gui
 
 # Or run live development mode with hot reload:
 cd gui && wails dev

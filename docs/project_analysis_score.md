@@ -1,4 +1,4 @@
-# Intelligent Storage Optimizer — Deep Systems Analysis Report (v2)
+# Dentry — Intelligent Dentry — Deep Systems Analysis Report (v2)
 
 > **Audit Date**: August 23, 2026 (Revision 2 — Post-Optimization)
 > **Previous Audit**: August 22, 2026 (v1)
@@ -158,7 +158,7 @@ w.Header().Set("Access-Control-Allow-Origin", "*")
 
 ```go
 // api.go:140
-"/home/blazex/Documents/git/storage-optimizer/gui/frontend/dist"
+"/home/blazex/Documents/git/dentry/gui/frontend/dist"
 ```
 
 **Risk**: Leaks developer filesystem structure. Will fail on other machines.

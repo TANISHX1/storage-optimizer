@@ -12,9 +12,9 @@ The Go core backend provides high-performance file crawling, streaming hashing, 
 In your terminal, navigate to the project root and run:
 ```bash
 # Start API server on 127.0.0.1:8080
-./go-core/bin/storage-optimizer serve --port 8080
+./go-core/bin/dentry serve --port 8080
 ```
-*(If you need to rebuild the Go binary: `cd go-core && go build -o bin/storage-optimizer cmd/storage-optimizer/main.go`)*
+*(If you need to rebuild the Go binary: `cd go-core && go build -o bin/dentry cmd/storage-optimizer/main.go`)*
 
 ### Step 2: Test API Health
 ```bash

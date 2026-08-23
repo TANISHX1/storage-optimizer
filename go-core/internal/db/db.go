@@ -11,7 +11,7 @@ import (
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
-	"storage-optimizer/go-core/internal/models"
+	"dentry/go-core/internal/models"
 )
 
 // ============================================================================

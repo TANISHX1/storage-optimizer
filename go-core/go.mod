@@ -1,4 +1,4 @@
-module storage-optimizer/go-core
+module dentry/go-core
 
 go 1.25.11
 

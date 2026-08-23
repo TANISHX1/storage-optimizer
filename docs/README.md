@@ -1,6 +1,6 @@
-# Intelligent Storage Optimizer — System Documentation
+# Dentry — Intelligent Dentry — System Documentation
 
-Welcome to the comprehensive technical documentation for the **Intelligent Storage Optimizer**. This documentation is designed both as an engineering reference manual and as an in-depth systems programming learning guide.
+Welcome to the comprehensive technical documentation for the **Dentry — Intelligent Dentry**. This documentation is designed both as an engineering reference manual and as an in-depth systems programming learning guide.
 
 ---
 

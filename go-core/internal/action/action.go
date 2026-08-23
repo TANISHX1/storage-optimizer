@@ -12,8 +12,8 @@ import (
 	"syscall"
 	"time"
 
-	"storage-optimizer/go-core/internal/db"
-	"storage-optimizer/go-core/internal/models"
+	"dentry/go-core/internal/db"
+	"dentry/go-core/internal/models"
 )
 
 // Critical Linux system directory prefixes strictly protected against mutation.

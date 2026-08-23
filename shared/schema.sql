@@ -1,4 +1,4 @@
--- Canonical SQLite Schema for Intelligent Storage Optimizer
+-- Canonical SQLite Schema for Dentry — Intelligent Dentry
 -- Single source of truth across Go Core, Python Analytics/Forecasting, and GUI Shell.
 
 CREATE TABLE IF NOT EXISTS files (

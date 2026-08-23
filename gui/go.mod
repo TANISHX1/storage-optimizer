@@ -1,4 +1,4 @@
-module storage-optimizer/gui
+module dentry/gui
 
 go 1.25.11
 

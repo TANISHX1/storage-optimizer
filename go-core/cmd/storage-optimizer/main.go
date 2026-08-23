@@ -13,13 +13,13 @@ import (
 	"syscall"
 	"time"
 
-	"storage-optimizer/go-core/internal/action"
-	"storage-optimizer/go-core/internal/api"
-	"storage-optimizer/go-core/internal/db"
-	"storage-optimizer/go-core/internal/dedup"
-	"storage-optimizer/go-core/internal/models"
-	"storage-optimizer/go-core/internal/scanner"
-	"storage-optimizer/go-core/internal/stale"
+	"dentry/go-core/internal/action"
+	"dentry/go-core/internal/api"
+	"dentry/go-core/internal/db"
+	"dentry/go-core/internal/dedup"
+	"dentry/go-core/internal/models"
+	"dentry/go-core/internal/scanner"
+	"dentry/go-core/internal/stale"
 )
 
 // ============================================================================
@@ -82,8 +82,8 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println(Bold + "Intelligent Storage Optimizer (Linux)" + Reset)
-	fmt.Println("Usage: storage-optimizer <command> [options]")
+	fmt.Println(Bold + "Dentry — Intelligent Storage Optimizer (Linux)" + Reset)
+	fmt.Println("Usage: dentry <command> [options]")
 	fmt.Println("\nCommands:")
 	fmt.Println("  serve / api          Start local HTTP REST API server on 127.0.0.1:8080 (Phase 5)")
 	fmt.Println("  scan <path>          Scan directory tree, prune deleted rows, and update metadata")
@@ -119,7 +119,7 @@ func handleScan(args []string) {
 
 	targetPath := scanCmd.Arg(0)
 	if targetPath == "" {
-		fmt.Println(Red + "Error: target path to scan is required. Example: storage-optimizer scan /path/to/scan" + Reset)
+		fmt.Println(Red + "Error: target path to scan is required. Example: dentry scan /path/to/scan" + Reset)
 		os.Exit(1)
 	}
 
@@ -352,7 +352,7 @@ func handleSnapshots(args []string) {
 	fmt.Printf("• Total Snapshots Recorded: %d\n\n", len(snapshots))
 
 	if len(snapshots) == 0 {
-		fmt.Println(Yellow + "No scan snapshots recorded yet. Run 'storage-optimizer scan <path>' first." + Reset)
+		fmt.Println(Yellow + "No scan snapshots recorded yet. Run 'dentry scan <path>' first." + Reset)
 		return
 	}
 
@@ -543,7 +543,7 @@ func handleServe(args []string) {
 
 	server := api.New(database, *portFlag)
 
-	fmt.Println("\n" + Bold + Green + "=== Storage Optimizer HTTP REST API Server (Phase 5) ===" + Reset)
+	fmt.Println("\n" + Bold + Green + "=== Dentry HTTP REST API Server (Phase 5) ===" + Reset)
 	fmt.Printf("• Base Endpoint:     %shttp://127.0.0.1:%d/api/v1%s\n", Bold+Cyan, *portFlag, Reset)
 	fmt.Println("• Active Endpoints:")
 	fmt.Println("  ├─ GET  /api/v1/health             -> Health check and service status")
@@ -573,7 +573,7 @@ func handleDelete(args []string) {
 	}
 
 	if *idsFlag == "" {
-		fmt.Println(Red + "Error: Missing required --ids flag. Example: storage-optimizer delete --ids 12,15 --mode trash" + Reset)
+		fmt.Println(Red + "Error: Missing required --ids flag. Example: dentry delete --ids 12,15 --mode trash" + Reset)
 		os.Exit(1)
 	}
 
@@ -666,7 +666,7 @@ func handleRestore(args []string) {
 	}
 
 	if *idFlag <= 0 {
-		fmt.Println(Red + "Error: Missing or invalid --id flag. Example: storage-optimizer restore --id 12" + Reset)
+		fmt.Println(Red + "Error: Missing or invalid --id flag. Example: dentry restore --id 12" + Reset)
 		os.Exit(1)
 	}
 

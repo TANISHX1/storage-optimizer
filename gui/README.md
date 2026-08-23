@@ -1,6 +1,6 @@
 # GUI Application Shell (Wails & Web Dashboard)
 
-This directory contains the desktop frontend and native Go application wrapper for the **Intelligent Storage Optimizer**.
+This directory contains the desktop frontend and native Go application wrapper for the **Dentry — Intelligent Dentry**.
 
 ---
 
@@ -20,14 +20,14 @@ We use **Wails v2** to package the application as a lightweight, native Linux de
 You have two convenient ways to run and use the GUI:
 
 ### Option A: Direct Web Dashboard via Go Core (Zero Extra Dependencies)
-The Go core API server (`storage-optimizer serve`) automatically serves the production GUI dashboard at `http://127.0.0.1:8080/`:
+The Go core API server (`dentry serve`) automatically serves the production GUI dashboard at `http://127.0.0.1:8080/`:
 ```bash
 # 1. Build the frontend
 cd gui/frontend && npm run build
 
 # 2. Start the core server
 cd ../../go-core
-./bin/storage-optimizer serve --port 8080
+./bin/dentry serve --port 8080
 
 # 3. Open in browser
 xdg-open http://127.0.0.1:8080/
@@ -38,7 +38,7 @@ If you have the `wails` CLI installed (`go install github.com/wailsapp/wails/v2/
 ```bash
 cd gui
 wails dev    # Runs live reload desktop window
-wails build  # Compiles native desktop binary (build/bin/storage-optimizer-gui)
+wails build  # Compiles native desktop binary (build/bin/dentry-gui)
 ```
 
 ---

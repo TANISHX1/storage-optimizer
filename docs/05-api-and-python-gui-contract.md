@@ -293,7 +293,7 @@ Both the **Python Forecasting Layer** (Sahil - Day 7) and the **Wails GUI Shell*
 ### 3.1 Backend Startup
 To spin up the Go REST API backend for model development and testing:
 ```bash
-./go-core/bin/storage-optimizer serve --port 8080
+./go-core/bin/dentry serve --port 8080
 ```
 
 ### 3.2 Target Deliverables for Python ML Layer

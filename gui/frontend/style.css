@@ -1,6 +1,6 @@
 /* ==========================================================================
    Apple Human Interface Guidelines (HIG) — macOS Dark Mode Design System
-   Intelligent Storage Optimizer
+   Dentry — Intelligent Dentry
    
    Color Reference: developer.apple.com/design/human-interface-guidelines/color
    Dark Mode:       developer.apple.com/design/human-interface-guidelines/dark-mode
@@ -182,21 +182,21 @@ body {
 }
 
 .brand-icon {
-  width: 26px;
-  height: 26px;
-  border-radius: 6px;
-  background: #000000;
-  border: 1px solid rgba(255, 255, 255, 0.15);
-  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.6);
+  width: 30px;
+  height: 30px;
+  background: transparent;
+  border: none;
+  box-shadow: none;
   display: flex;
   align-items: center;
   justify-content: center;
-  color: #ffffff;
 }
 
-.brand-icon svg {
-  width: 13px;
-  height: 13px;
+.brand-icon svg,
+.brand-icon img {
+  width: 28px;
+  height: 28px;
+  object-fit: contain;
 }
 
 .brand-text {

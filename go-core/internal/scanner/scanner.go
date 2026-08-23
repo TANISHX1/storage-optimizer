@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"storage-optimizer/go-core/internal/models"
+	"dentry/go-core/internal/models"
 )
 
 // ============================================================================

@@ -18,7 +18,7 @@ func main() {
 
 	// Configure and create application with Wails v2
 	err := wails.Run(&options.App{
-		Title:             "Intelligent Storage Optimizer",
+		Title:             "Dentry — Intelligent Dentry",
 		Width:             1280,
 		Height:            820,
 		MinWidth:          960,
