@@ -499,7 +499,6 @@ func findDefaultPath(relPath string) string {
 		relPath,
 		filepath.Join("..", relPath),
 		filepath.Join("../..", relPath),
-		filepath.Join("/home/blazex/Documents/git/storage-optimizer", relPath),
 	}
 	for _, c := range candidates {
 		if _, err := os.Stat(filepath.Dir(c)); err == nil {

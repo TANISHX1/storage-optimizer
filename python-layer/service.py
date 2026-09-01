@@ -1,3 +1,4 @@
+import os
 from typing import Any, Optional
 from datetime import datetime
 
@@ -27,7 +28,7 @@ DEFAULT_TOTAL_CAPACITY_BYTES = 256 * (1024 ** 3)
 FORECAST_DAYS = 30
 CAPACITY_FORECAST_DAYS = 365
 STALE_DAYS = 30
-MONITORED_ROOT = "/home/vanshpratapsinghjadon/Desktop/storage-optimizer"
+MONITORED_ROOT = os.getenv("MONITORED_ROOT", None)
 # =========================================================
 # FastAPI Application
 # =========================================================

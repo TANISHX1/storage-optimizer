@@ -344,23 +344,24 @@
 
             <div class="scan-form">
               <div class="form-group">
-                <label for="scan-path-input">Target Root Directory</label>
+                <label for="scan-path-input">Target Root Directory / Repository</label>
                 <div class="input-with-action">
-                  <input type="text" id="scan-path-input" placeholder="/home/blazex/Documents" value="/home/blazex/Documents">
-                  <button class="btn btn-secondary btn-icon-only" id="btn-browse-folder" onclick="app.chooseNativeFolder()" title="Choose Folder in OS File Dialog">
+                  <input type="text" id="scan-path-input" placeholder="Enter path (e.g. /home/user/Documents or C:\Projects)" value="">
+                  <button class="btn btn-secondary btn-icon-only" id="btn-browse-folder" onclick="app.chooseNativeFolder()" title="Select directory / repo folder in OS dialog">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                       <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
                     </svg>
                     <span>Browse...</span>
                   </button>
+                  <input type="file" id="directory-picker-hidden" webkitdirectory directory style="display: none;" onchange="app.handleFolderSelect(event)">
                 </div>
 
                 <div class="preset-chips">
                   <span class="preset-label">Quick Locations:</span>
-                  <button class="chip" onclick="app.setScanPath('/home/blazex/Documents')">📁 Documents</button>
-                  <button class="chip" onclick="app.setScanPath('/home/blazex/Downloads')">📥 Downloads</button>
-                  <button class="chip" onclick="app.setScanPath('/home/blazex')">🏠 Home</button>
-                  <button class="chip" onclick="app.setScanPath('/tmp')">⚡ /tmp</button>
+                  <button class="chip" onclick="app.setQuickPath('documents')">📁 Documents</button>
+                  <button class="chip" onclick="app.setQuickPath('downloads')">📥 Downloads</button>
+                  <button class="chip" onclick="app.setQuickPath('home')">🏠 Home</button>
+                  <button class="chip" onclick="app.setQuickPath('tmp')">⚡ /tmp</button>
                 </div>
               </div>
 

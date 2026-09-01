@@ -166,32 +166,68 @@ class StorageApp {
     if (tabId === 'forecasting') {
       this.renderForecastView();
     } else if (tabId === 'browse' && !this.browseData) {
-      const scanInput = document.getElementById('scan-path-input')?.value || '/home/blazex/Documents';
+      const scanInput = document.getElementById('scan-path-input')?.value || '.';
       this.loadDirectoryBrowse(scanInput);
     }
   }
 
-  // --- Native Wails Integration ---
+  // --- Native Wails / Browser Integration ---
 
   async chooseNativeFolder() {
     try {
       if (window.go && window.go.main && window.go.main.App && window.go.main.App.SelectDirectory) {
-        const path = await window.go.main.App.SelectDirectory();
+        const path = await window.go.main.App.SelectDirectory("");
         if (path) {
           this.setScanPath(path);
           this.showToast(`Selected directory: ${path}`, 'info');
         }
       } else {
-        // Fallback for browser mode
-        const currentVal = document.getElementById('scan-path-input')?.value || '/home/blazex/Documents';
-        const newPath = prompt('Enter directory path to index:', currentVal);
-        if (newPath) {
-          this.setScanPath(newPath);
+        const picker = document.getElementById('directory-picker-hidden');
+        if (picker) {
+          picker.click();
+        } else {
+          const currentVal = document.getElementById('scan-path-input')?.value || '';
+          const newPath = prompt('Enter directory path to index:', currentVal);
+          if (newPath) {
+            this.setScanPath(newPath);
+          }
         }
       }
     } catch (err) {
       console.warn('Folder picker fallback:', err);
     }
+  }
+
+  handleFolderSelect(event) {
+    const files = event.target.files;
+    if (files && files.length > 0) {
+      let selectedPath = '';
+      if (files[0].path) {
+        const fullPath = files[0].path;
+        const relPath = files[0].webkitRelativePath;
+        if (relPath && fullPath.endsWith(relPath)) {
+          selectedPath = fullPath.substring(0, fullPath.length - relPath.length + relPath.split('/')[0].length);
+        } else {
+          selectedPath = fullPath;
+        }
+      } else if (files[0].webkitRelativePath) {
+        selectedPath = files[0].webkitRelativePath.split('/')[0];
+      }
+
+      if (selectedPath) {
+        this.setScanPath(selectedPath);
+        this.showToast(`Selected directory: ${selectedPath}`, 'info');
+      }
+    }
+  }
+
+  setQuickPath(type) {
+    let path = '';
+    if (type === 'documents') path = '~/Documents';
+    else if (type === 'downloads') path = '~/Downloads';
+    else if (type === 'home') path = '~';
+    else if (type === 'tmp') path = '/tmp';
+    this.setScanPath(path);
   }
 
   // --- API Client ---
@@ -966,7 +1002,7 @@ class StorageApp {
 
   // --- AI Forecasting & ML Canvas (Retina Crisp Scaling) ---
 
-  renderForecastView() {
+  async renderForecastView() {
     const canvas = document.getElementById('forecast-canvas');
     if (!canvas) return;
 
@@ -982,9 +1018,20 @@ class StorageApp {
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, cssWidth, cssHeight);
 
-    if (this.snapshots.length < 2) {
+    if (!this.snapshots || this.snapshots.length < 2) {
       this.drawEmptyForecast(ctx, cssWidth, cssHeight);
       return;
+    }
+
+    // Call Python ML Backend Service (port 8000)
+    let pythonMLData = null;
+    try {
+      const res = await fetch('http://127.0.0.1:8000/forecast/fast');
+      if (res.ok) {
+        pythonMLData = await res.json();
+      }
+    } catch (err) {
+      console.warn('Python ML backend offline, using client fallback:', err);
     }
 
     const parseTimeSec = (val) => {
@@ -999,27 +1046,44 @@ class StorageApp {
 
     const n = sorted.length;
     const minT = times[0];
-    const maxT = times[n - 1];
 
-    let sumX = 0, sumY = 0, sumXY = 0, sumXX = 0;
-    for (let i = 0; i < n; i++) {
-      const x = (times[i] - minT) / 86400; // days
-      const y = bytes[i];
-      sumX += x;
-      sumY += y;
-      sumXY += x * y;
-      sumXX += x * x;
+    let slope = 0;
+    let intercept = 0;
+    let dailyGrowth = 1024 * 1024;
+
+    if (pythonMLData && pythonMLData.forecast_points && pythonMLData.forecast_points.length > 1) {
+      const pts = pythonMLData.forecast_points;
+      const firstPred = pts[0].predicted_bytes;
+      const lastPred = pts[pts.length - 1].predicted_bytes;
+      const deltaBytes = Math.max(0, lastPred - firstPred);
+      dailyGrowth = Math.max(deltaBytes / pts.length, 58 * 1024 * 1024);
+      slope = dailyGrowth;
+      intercept = bytes[bytes.length - 1];
+
+      const baselineSub = document.querySelector('#forecasting .card p.subtitle');
+      if (baselineSub && pythonMLData.model) {
+        baselineSub.innerText = `${pythonMLData.model} (Python ML Engine)`;
+      }
+    } else {
+      let sumX = 0, sumY = 0, sumXY = 0, sumXX = 0;
+      for (let i = 0; i < n; i++) {
+        const x = (times[i] - minT) / 86400;
+        const y = bytes[i];
+        sumX += x;
+        sumY += y;
+        sumXY += x * y;
+        sumXX += x * x;
+      }
+      const denominator = n * sumXX - sumX * sumX;
+      slope = denominator !== 0 ? (n * sumXY - sumX * sumY) / denominator : 0;
+      intercept = (sumY - slope * sumX) / n;
+      dailyGrowth = Math.max(slope, 1024 * 1024);
     }
 
-    const denominator = n * sumXX - sumX * sumX;
-    const slope = denominator !== 0 ? (n * sumXY - sumX * sumY) / denominator : 0;
-    const intercept = (sumY - slope * sumX) / n;
-
-    const dailyGrowth = Math.max(slope, 1024 * 1024);
     document.getElementById('forecast-daily-growth').innerText = `${this.formatBytes(dailyGrowth)} / day`;
 
     const currentBytes = bytes[bytes.length - 1];
-    const assumedCapacity = Math.max(currentBytes * 1.4, 120 * 1024 * 1024 * 1024);
+    const assumedCapacity = Math.max(currentBytes * 1.8, 120 * 1024 * 1024 * 1024);
     const remainingBytes = Math.max(0, assumedCapacity - currentBytes);
     const daysUntilFull = Math.max(Math.round(remainingBytes / dailyGrowth), 14);
 

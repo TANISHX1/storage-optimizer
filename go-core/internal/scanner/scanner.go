@@ -224,6 +224,16 @@ func (s *Scanner) processDirectory(
 			return
 		}
 	}
+
+	if s.config.ProgressFunc != nil {
+		s.config.ProgressFunc(Stats{
+			FilesScanned: atomic.LoadInt64(filesScanned),
+			DirsScanned:  atomic.LoadInt64(dirsScanned),
+			TotalBytes:   atomic.LoadInt64(totalBytes),
+			ErrorsCount:  atomic.LoadInt64(errorsCount),
+			ScanStart:    scanStartTime,
+		})
+	}
 }
 
 // extractLinuxMetadata pulls Inode, Atime, Mtime, and classifies system path categories.

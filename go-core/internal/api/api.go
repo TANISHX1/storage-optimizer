@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -137,8 +138,6 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 		"../gui/frontend/dist",
 		"gui/frontend",
 		"../gui/frontend",
-		"/home/blazex/Documents/git/dentry/gui/frontend/dist",
-		"/home/blazex/Documents/git/dentry/gui/frontend",
 	}
 
 	for _, dir := range guiCandidates {
@@ -210,10 +209,34 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	absPath, err := filepath.Abs(req.Path)
-	if err != nil {
-		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("Invalid directory path: %v", err))
-		return
+	targetPath := req.Path
+	if strings.HasPrefix(targetPath, "~") {
+		if homeDir, err := os.UserHomeDir(); err == nil {
+			targetPath = filepath.Join(homeDir, strings.TrimPrefix(targetPath, "~"))
+		}
+	}
+
+	absPath := targetPath
+	if !filepath.IsAbs(targetPath) {
+		cwd, _ := os.Getwd()
+		candidates := []string{
+			filepath.Join(cwd, targetPath),
+			filepath.Join(cwd, "..", targetPath),
+			filepath.Join(cwd, "..", "..", targetPath),
+		}
+		found := false
+		for _, c := range candidates {
+			if info, err := os.Stat(c); err == nil && info.IsDir() {
+				absPath = c
+				found = true
+				break
+			}
+		}
+		if !found {
+			if cleanAbs, err := filepath.Abs(targetPath); err == nil {
+				absPath = cleanAbs
+			}
+		}
 	}
 
 	if req.Workers <= 0 {
@@ -264,6 +287,14 @@ func (s *Server) executeBackgroundScan(targetPath string, workers int, noPrune b
 		RootPath:      targetPath,
 		NumWorkers:    workers,
 		ChannelBuffer: 4096,
+		ProgressFunc: func(p scanner.Stats) {
+			s.scanMu.Lock()
+			if s.currentScan != nil && s.currentScan.Status == "scanning" {
+				s.currentScan.FilesScanned = p.FilesScanned
+				s.currentScan.TotalBytes = p.TotalBytes
+			}
+			s.scanMu.Unlock()
+		},
 	})
 
 	stats, scanErr := scn.Scan(ctx, metaChan)
