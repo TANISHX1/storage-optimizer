@@ -15,6 +15,10 @@ The **Dentry — Intelligent Dentry** is a high-performance, concurrency-safe sy
 
 ---
 
+![System Architecture](architecture.svg)
+
+![System Workflow](workflow.svg)
+
 ## 2. Component Topology
 
 ```

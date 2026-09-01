@@ -4,9 +4,14 @@ A high-performance, concurrency-safe desktop systems tool for Linux that concurr
 
 ---
 
-## 1. Full System Architecture
+## 1. Full System Architecture & Execution Workflow
 
-```
+![Dentry Architecture](docs/architecture.svg)
+
+![Dentry Workflow](docs/workflow.svg)
+
+<details>
+<summary>View Text Architecture ASCII Diagram</summary>
                                   ┌────────────────────────────────────────┐
                                   │       Desktop GUI Shell (Wails v2)     │
                                   │      (HTML5 / CSS3 / Vanilla JS)       │
@@ -42,6 +47,7 @@ A high-performance, concurrency-safe desktop systems tool for Linux that concurr
                                                 │     data/optimizer.db     │
                                                 └───────────────────────────┘
 ```
+</details>
 
 ---
 
@@ -146,7 +152,15 @@ storage-optimizer/
 
 ## 4. Quickstart & CLI Reference
 
-### 4.1 Building from Source
+### 4.1 Running via Unified Startup Script
+
+Run the entire ecosystem (Go Systems Core + Python ML Layer) concurrently with a single command:
+
+```bash
+./start.sh
+```
+
+### 4.2 Building from Source
 
 ```bash
 # 1. Build Go Systems Core CLI
