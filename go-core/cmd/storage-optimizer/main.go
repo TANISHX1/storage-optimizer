@@ -17,6 +17,7 @@ import (
 	"dentry/go-core/internal/api"
 	"dentry/go-core/internal/db"
 	"dentry/go-core/internal/dedup"
+	"dentry/go-core/internal/ml"
 	"dentry/go-core/internal/models"
 	"dentry/go-core/internal/scanner"
 	"dentry/go-core/internal/stale"
@@ -66,6 +67,10 @@ func main() {
 		handleSnapshots(os.Args[2:])
 	case "serve", "api":
 		handleServe(os.Args[2:])
+	case "forecast":
+		handleForecast(os.Args[2:])
+	case "analysis":
+		handleAnalysis(os.Args[2:])
 	case "delete":
 		handleDelete(os.Args[2:])
 	case "restore":
@@ -85,7 +90,9 @@ func printUsage() {
 	fmt.Println(Bold + "Dentry — Intelligent Storage Optimizer (Linux)" + Reset)
 	fmt.Println("Usage: dentry <command> [options]")
 	fmt.Println("\nCommands:")
-	fmt.Println("  serve / api          Start local HTTP REST API server on 127.0.0.1:8080 (Phase 5)")
+	fmt.Println("  serve / api          Start daemon over Unix socket (default) + optional --tcp dev flag")
+	fmt.Println("  forecast             Run Go ML storage growth forecast (linear/poly/Holt)")
+	fmt.Println("  analysis             Show full disk capacity (statfs), forecast & recommendations")
 	fmt.Println("  scan <path>          Scan directory tree, prune deleted rows, and update metadata")
 	fmt.Println("  duplicates           Identify duplicate files and calculate wasted disk space")
 	fmt.Println("  stale --days N       Identify stale files, forgotten logs, temp junk & crash snapshots")
@@ -146,6 +153,13 @@ func handleScan(args []string) {
 
 	metaChan := make(chan models.FileMetadata, 4096)
 	errChan := make(chan error, 16)
+	errDone := make(chan struct{})
+	go func() {
+		defer close(errDone)
+		for err := range errChan {
+			fmt.Printf(Yellow+"[WARN] DB write error: %v\n"+Reset, err)
+		}
+	}()
 
 	writerDone := make(chan struct{})
 	go func() {
@@ -164,6 +178,8 @@ func handleScan(args []string) {
 	stats, scanErr := s.Scan(ctx, metaChan)
 	close(metaChan)
 	<-writerDone
+	close(errChan)
+	<-errDone
 
 	if scanErr != nil && scanErr != context.Canceled {
 		fmt.Printf(Red+"[ERROR] Scan error: %v\n"+Reset, scanErr)
@@ -189,14 +205,21 @@ func handleScan(args []string) {
 
 	// Precompute staleness scores & duplicate clusters
 	staleEngine := stale.New(database, stale.Config{NumWorkers: *workersFlag})
-	_, _ = staleEngine.ComputeAndPersistScores(ctx)
+	if _, err := staleEngine.ComputeAndPersistScores(ctx); err != nil {
+		fmt.Printf(Yellow+"[WARN] Staleness calculation failed: %v\n"+Reset, err)
+	}
 
 	dedupEngine := dedup.New(database, dedup.Config{NumWorkers: *workersFlag})
-	_, _ = dedupEngine.Execute(ctx)
+	if _, err := dedupEngine.Execute(ctx); err != nil {
+		fmt.Printf(Yellow+"[WARN] Duplicate clustering failed: %v\n"+Reset, err)
+	}
 
 	elapsed := stats.Duration
-	filesPerSec := float64(stats.FilesScanned) / elapsed.Seconds()
-	mbPerSec := (float64(stats.TotalBytes) / (1024 * 1024)) / elapsed.Seconds()
+	var filesPerSec, mbPerSec float64
+	if elapsed.Seconds() > 0 {
+		filesPerSec = float64(stats.FilesScanned) / elapsed.Seconds()
+		mbPerSec = (float64(stats.TotalBytes) / (1024 * 1024)) / elapsed.Seconds()
+	}
 
 	fmt.Println("\n" + Bold + Green + "=== Scan & Incremental Sync Completed ===" + Reset)
 	fmt.Printf("• Root Directory:   %s\n", absTarget)
@@ -510,7 +533,8 @@ func findDefaultPath(relPath string) string {
 
 func handleServe(args []string) {
 	serveCmd := flag.NewFlagSet("serve", flag.ExitOnError)
-	portFlag := serveCmd.Int("port", 8080, "Port to listen on for HTTP REST API")
+	sockFlag := serveCmd.String("socket", api.DefaultSocketPath(), "Unix domain socket path (mode 0600)")
+	tcpFlag := serveCmd.String("tcp", "", "Optional dev TCP address (e.g. 127.0.0.1:8080); disabled by default")
 	dbFlag := serveCmd.String("db", "", "Path to SQLite database file")
 	schemaFlag := serveCmd.String("schema", "", "Path to schema.sql file")
 
@@ -540,22 +564,119 @@ func handleServe(args []string) {
 	}
 	defer database.Close()
 
-	server := api.New(database, *portFlag)
+	server := api.New(database, api.Config{
+		SocketPath: *sockFlag,
+		TCPAddr:    *tcpFlag,
+	})
 
-	fmt.Println("\n" + Bold + Green + "=== Dentry HTTP REST API Server (Phase 5) ===" + Reset)
-	fmt.Printf("• Base Endpoint:     %shttp://127.0.0.1:%d/api/v1%s\n", Bold+Cyan, *portFlag, Reset)
-	fmt.Println("• Active Endpoints:")
-	fmt.Println("  ├─ GET  /api/v1/health             -> Health check and service status")
-	fmt.Println("  ├─ GET  /api/v1/stats              -> Storage overview & category breakdowns")
-	fmt.Println("  ├─ POST /api/v1/scan               -> Start async background directory scan")
-	fmt.Println("  ├─ GET  /api/v1/scan/status        -> Poll real-time / last-completed scan status")
-	fmt.Println("  ├─ GET  /api/v1/files/duplicates   -> Find duplicate clusters and wasted bytes")
-	fmt.Println("  ├─ GET  /api/v1/files/stale        -> Rank inactive/stale files (query: days, min_score, limit)")
-	fmt.Println("  ├─ GET  /api/v1/snapshots          -> Time-series snapshots for Sahil's Python forecasting")
-	fmt.Println("\n" + Gray + "Press Ctrl+C to stop the API server." + Reset)
+	fmt.Println("\n" + Bold + Green + "=== Dentry Core Daemon (HTTP-over-UDS + Native Go ML) ===" + Reset)
+	fmt.Printf("• Unix Socket:  %s%s%s\n", Bold+Cyan, *sockFlag, Reset)
+	if *tcpFlag != "" {
+		fmt.Printf("• Dev TCP Addr: %shttp://%s%s\n", Yellow, *tcpFlag, Reset)
+	}
+	fmt.Printf("• Quick test:   curl --unix-socket %s http://dentry/api/v1/health\n", *sockFlag)
+	fmt.Println(Gray + "Press Ctrl+C to stop the daemon." + Reset)
 
 	if err := server.Start(ctx); err != nil {
 		fmt.Printf(Red+"[API ERROR] %v\n"+Reset, err)
+	}
+}
+
+func handleForecast(args []string) {
+	fCmd := flag.NewFlagSet("forecast", flag.ExitOnError)
+	rootFlag := fCmd.String("root", "", "Root path to forecast (defaults to most recently scanned root)")
+	daysFlag := fCmd.Int("days", ml.DefaultForecastDays, "Forecast horizon in days")
+	dbFlag := fCmd.String("db", "", "Path to SQLite database file")
+	schemaFlag := fCmd.String("schema", "", "Path to schema.sql file")
+	if err := fCmd.Parse(args); err != nil {
+		os.Exit(1)
+	}
+	dbPath := *dbFlag
+	if dbPath == "" {
+		dbPath = findDefaultPath("data/optimizer.db")
+	}
+	schemaPath := *schemaFlag
+	if schemaPath == "" {
+		schemaPath = findDefaultPath("shared/schema.sql")
+	}
+	database, err := db.Open(dbPath, schemaPath)
+	if err != nil {
+		fmt.Printf(Red+"[FATAL] %v\n"+Reset, err)
+		os.Exit(1)
+	}
+	defer database.Close()
+
+	ctx := context.Background()
+	var snaps []models.ScanSnapshot
+	if *rootFlag != "" {
+		snaps, err = database.GetSnapshotsByRoot(ctx, *rootFlag, 1000)
+	} else {
+		snaps, err = database.GetSnapshots(ctx, 1000)
+		if len(snaps) > 0 {
+			*rootFlag = snaps[len(snaps)-1].RootPath
+		}
+	}
+	if err != nil {
+		fmt.Printf(Red+"[ERROR] %v\n"+Reset, err)
+		os.Exit(1)
+	}
+	res := ml.RunForecast(snaps, *rootFlag, *daysFlag, 3)
+	fmt.Println("\n" + Bold + Green + "=== Dentry Go ML Forecast ===" + Reset)
+	fmt.Printf("• Root:      %s\n", res.Root)
+	fmt.Printf("• Status:    %s (%d/%d snapshots, %.2f days)\n", res.Status, res.SnapshotsUsed, res.SnapshotsRequired, res.HistoryDays)
+	if res.Status != "ready" {
+		fmt.Println("• Message:   " + res.Message)
+		return
+	}
+	fmt.Printf("• Model:     %s\n", res.Model)
+	fmt.Printf("• Growth:    %s/day\n", ml.FormatBytes(res.DailyGrowthBytes))
+	fmt.Printf("• MAE/RMSE:  %s / %s (MAPE %.2f%%)\n", ml.FormatBytes(res.MAEBytes), ml.FormatBytes(res.RMSEBytes), res.MAPEPercent)
+	if n := len(res.ForecastPoints); n > 0 {
+		last := res.ForecastPoints[n-1]
+		fmt.Printf("• +%dd Est:  %s (%s)\n", n, ml.FormatBytes(last.PredictedBytes), last.Date.Format("2006-01-02"))
+	}
+}
+
+func handleAnalysis(args []string) {
+	aCmd := flag.NewFlagSet("analysis", flag.ExitOnError)
+	rootFlag := aCmd.String("root", "", "Root path to analyze")
+	daysFlag := aCmd.Int("days", ml.CapacityForecastDays, "Forecast horizon in days")
+	dbFlag := aCmd.String("db", "", "Path to SQLite database file")
+	schemaFlag := aCmd.String("schema", "", "Path to schema.sql file")
+	if err := aCmd.Parse(args); err != nil {
+		os.Exit(1)
+	}
+	dbPath := *dbFlag
+	if dbPath == "" {
+		dbPath = findDefaultPath("data/optimizer.db")
+	}
+	schemaPath := *schemaFlag
+	if schemaPath == "" {
+		schemaPath = findDefaultPath("shared/schema.sql")
+	}
+	database, err := db.Open(dbPath, schemaPath)
+	if err != nil {
+		fmt.Printf(Red+"[FATAL] %v\n"+Reset, err)
+		os.Exit(1)
+	}
+	defer database.Close()
+
+	ctx := context.Background()
+	stats, err := database.GetStorageStats(ctx)
+	if err != nil {
+		fmt.Printf(Red+"[ERROR] %v\n"+Reset, err)
+		os.Exit(1)
+	}
+	snaps, _ := database.GetSnapshots(ctx, 1000)
+	report := ml.Analyze(stats, snaps, *rootFlag, *daysFlag, 30)
+	fmt.Println("\n" + Bold + Green + "=== Dentry Storage Analysis ===" + Reset)
+	if report.Disk != nil {
+		fmt.Printf("• Partition: %s (%.1f%% used — %s / %s)\n", report.Disk.Path, report.Disk.UsedPercent, formatBytes(int64(report.Disk.UsedBytes)), formatBytes(int64(report.Disk.TotalBytes)))
+	}
+	fmt.Printf("• Forecast:  %s (%s)\n", report.Forecast.Status, report.Forecast.Message)
+	fmt.Printf("• Recs:      %d\n", len(report.Recommendations))
+	for _, r := range report.Recommendations {
+		fmt.Printf("  [%s] %s — %s\n", strings.ToUpper(r.Severity), r.Title, r.Message)
 	}
 }
 
@@ -754,14 +875,22 @@ func handleActionsLog(args []string) {
 	fmt.Println(Gray + "----------------------------------------------------------------------------------------------------" + Reset)
 
 	for _, a := range logs {
-		modeBadge := Green + "[TRASH]" + Reset
+		modeStr := "[TRASH]"
+		modeColor := Green
 		if a.ActionMode == models.ActionModePermanent {
-			modeBadge = Red + "[PERM]" + Reset
+			modeStr = "[PERM]"
+			modeColor = Red
+		}
+		if a.Status == "restored" {
+			modeStr = "[RESTORED]"
+			modeColor = Cyan
 		}
 
-		fmt.Printf("#%-5d  %-10s  %-12s  %-20s  %s\n",
+		fmt.Printf("#%-5d  %s%-10s%s  %-12s  %-20s  %s\n",
 			a.ID,
-			modeBadge,
+			modeColor,
+			modeStr,
+			Reset,
 			formatBytes(a.FileSize),
 			a.PerformedAt.Format("2006-01-02 15:04:05"),
 			a.FilePath,

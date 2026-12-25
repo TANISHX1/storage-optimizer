@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Dentry Storage Optimizer
+Comment=Native Linux storage analyzer, deduplicator, and growth forecaster
+Exec=dentry-desktop
+Icon=drive-harddisk
+Terminal=false
+Categories=System;Utility;FileTools;
+StartupNotify=true

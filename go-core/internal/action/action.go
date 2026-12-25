@@ -14,6 +14,7 @@ import (
 
 	"dentry/go-core/internal/db"
 	"dentry/go-core/internal/models"
+	"dentry/go-core/internal/scanner"
 )
 
 // Critical Linux system directory prefixes strictly protected against mutation.
@@ -156,10 +157,13 @@ func (e *Engine) verifySafety(file *models.FileMetadata) error {
 		return fmt.Errorf("path %q is a symlink; mutating symlinks directly is prohibited", cleanPath)
 	}
 
-	// Verify Inode & Size Match to prevent race condition or swap attacks
+	// Verify Inode, Dev & Size Match to prevent race condition or swap attacks
 	if sysStat, ok := stat.Sys().(*syscall.Stat_t); ok {
-		if uint64(sysStat.Ino) != file.Inode && file.Inode != 0 {
+		if file.Inode != 0 && uint64(sysStat.Ino) != file.Inode {
 			return fmt.Errorf("disk inode (%d) does not match database record (%d): file was swapped", sysStat.Ino, file.Inode)
+		}
+		if file.Dev != 0 && uint64(sysStat.Dev) != file.Dev {
+			return fmt.Errorf("disk device (%d) does not match database record (%d): file moved across filesystems", sysStat.Dev, file.Dev)
 		}
 	}
 
@@ -201,15 +205,11 @@ func (e *Engine) trashFile(ctx context.Context, file models.FileMetadata) (*mode
 
 	trashInfoPath := filepath.Join(trashInfoDir, destFileName+".trashinfo")
 
-	// Write XDG FreeDesktop .trashinfo metadata
+	// Write XDG FreeDesktop .trashinfo metadata with per-segment URL escaping (preserving '/').
 	now := time.Now()
-	// Format deletion date in ISO 8601 (YYYY-MM-DDThh:mm:ss)
 	delDate := now.Format("2006-01-02T15:04:05")
-	// URL-escape the original path as recommended by FreeDesktop spec
-	escapedPath := url.PathEscape(file.Path)
-	// Some desktop environments prefer raw or escaped paths; standard XDG format:
-	trashInfoContent := fmt.Sprintf("[Trash Info]\nPath=%s\nDeletionDate=%s\n", file.Path, delDate)
-	_ = escapedPath
+	escapedPath := escapeTrashPath(file.Path)
+	trashInfoContent := fmt.Sprintf("[Trash Info]\nPath=%s\nDeletionDate=%s\n", escapedPath, delDate)
 
 	if err := os.WriteFile(trashInfoPath, []byte(trashInfoContent), 0600); err != nil {
 		return nil, fmt.Errorf("failed to write .trashinfo metadata: %w", err)
@@ -225,12 +225,13 @@ func (e *Engine) trashFile(ctx context.Context, file models.FileMetadata) (*mode
 	// Audit Log
 	actionLogID, err := e.db.LogAction(ctx, file.Path, models.ActionModeTrash, &destFilePath, file.Size)
 	if err != nil {
-		// Non-fatal, but logged
-		fmt.Printf("[WARN] Failed to write action log: %v\n", err)
+		return nil, fmt.Errorf("failed to write action log: %w", err)
 	}
 
 	// Purge file record from database
-	_ = e.db.DeleteFileByID(ctx, file.ID)
+	if err := e.db.DeleteFileByID(ctx, file.ID); err != nil {
+		return nil, fmt.Errorf("failed to remove file record %d from index: %w", file.ID, err)
+	}
 
 	return &models.ActionLog{
 		ID:            actionLogID,
@@ -238,23 +239,24 @@ func (e *Engine) trashFile(ctx context.Context, file models.FileMetadata) (*mode
 		ActionMode:    models.ActionModeTrash,
 		TrashedToPath: &destFilePath,
 		FileSize:      file.Size,
+		Status:        "completed",
 		PerformedAt:   now,
 	}, nil
 }
 
-// permanentDeleteFile physically removes the file from disk after writing audit logs.
+// permanentDeleteFile physically removes the file from disk and logs the action on success.
 func (e *Engine) permanentDeleteFile(ctx context.Context, file models.FileMetadata) (*models.ActionLog, error) {
 	now := time.Now()
 
-	// 1. Mandatory Audit Logging BEFORE filesystem mutation
-	actionLogID, err := e.db.LogAction(ctx, file.Path, models.ActionModePermanent, nil, file.Size)
-	if err != nil {
-		return nil, fmt.Errorf("failed to record action log before deletion: %w", err)
-	}
-
-	// 2. Physical File Deletion
+	// 1. Physical File Deletion
 	if err := os.Remove(file.Path); err != nil {
 		return nil, fmt.Errorf("os.Remove failed on %s: %w", file.Path, err)
+	}
+
+	// 2. Audit Logging (only recorded once deletion actually succeeded)
+	actionLogID, err := e.db.LogAction(ctx, file.Path, models.ActionModePermanent, nil, file.Size)
+	if err != nil {
+		return nil, fmt.Errorf("file deleted but failed to record action log: %w", err)
 	}
 
 	// 3. Purge file record from database
@@ -266,11 +268,12 @@ func (e *Engine) permanentDeleteFile(ctx context.Context, file models.FileMetada
 		ActionMode:    models.ActionModePermanent,
 		TrashedToPath: nil,
 		FileSize:      file.Size,
+		Status:        "completed",
 		PerformedAt:   now,
 	}, nil
 }
 
-// Restore restores a previously trashed file back to its original location.
+// Restore restores a previously trashed file back to its original location while preserving the audit log.
 func (e *Engine) Restore(ctx context.Context, actionLogID int64) (*models.ActionLog, error) {
 	logEntry, err := e.db.GetActionLogByID(ctx, actionLogID)
 	if err != nil {
@@ -283,6 +286,9 @@ func (e *Engine) Restore(ctx context.Context, actionLogID int64) (*models.Action
 	if logEntry.ActionMode != models.ActionModeTrash {
 		return nil, fmt.Errorf("cannot restore action #%d: action mode is %q (only 'trash' can be restored)", actionLogID, logEntry.ActionMode)
 	}
+	if logEntry.Status == "restored" {
+		return nil, fmt.Errorf("action #%d has already been restored", actionLogID)
+	}
 
 	if logEntry.TrashedToPath == nil || *logEntry.TrashedToPath == "" {
 		return nil, fmt.Errorf("action log #%d has no trashed path recorded", actionLogID)
@@ -292,8 +298,7 @@ func (e *Engine) Restore(ctx context.Context, actionLogID int64) (*models.Action
 	origPath := logEntry.FilePath
 
 	// Verify trashed file exists
-	stat, err := os.Lstat(trashedPath)
-	if err != nil {
+	if _, err := os.Lstat(trashedPath); err != nil {
 		return nil, fmt.Errorf("trashed file %q not found on disk: %w", trashedPath, err)
 	}
 
@@ -318,38 +323,55 @@ func (e *Engine) Restore(ctx context.Context, actionLogID int64) (*models.Action
 	trashInfoPath := filepath.Join(e.trashDir, "info", baseName+".trashinfo")
 	_ = os.Remove(trashInfoPath)
 
-	// Clean up action log entry
-	_ = e.db.DeleteActionLog(ctx, actionLogID)
+	// Mark audit log entry as restored instead of deleting history.
+	if err := e.db.MarkActionRestored(ctx, actionLogID); err != nil {
+		return nil, fmt.Errorf("file restored but failed to update audit log #%d: %w", actionLogID, err)
+	}
+	now := time.Now()
+	logEntry.Status = "restored"
+	logEntry.RestoredAt = &now
 
-	// Re-stat the restored file and re-insert into database
+	// Re-stat the restored file and re-insert into database with proper classification.
 	if restoredStat, err := os.Lstat(origPath); err == nil {
-		var inode uint64
-		var atime, mtime time.Time
-		mtime = restoredStat.ModTime()
-		atime = mtime
+		var inode, dev uint64
+		mtime := restoredStat.ModTime()
+		atime := mtime
 		if sysStat, ok := restoredStat.Sys().(*syscall.Stat_t); ok {
 			inode = uint64(sysStat.Ino)
+			dev = uint64(sysStat.Dev)
 			atime = time.Unix(sysStat.Atim.Sec, sysStat.Atim.Nsec)
 			mtime = time.Unix(sysStat.Mtim.Sec, sysStat.Mtim.Nsec)
 		}
 
-		// Insert back into files table
+		ext := strings.ToLower(filepath.Ext(origPath))
+		isSys, cat := scanner.ClassifyPath(origPath, ext)
 		meta := models.FileMetadata{
 			Path:          origPath,
 			Size:          restoredStat.Size(),
 			Mtime:         mtime,
 			Atime:         atime,
 			Inode:         inode,
-			Extension:     strings.ToLower(filepath.Ext(origPath)),
-			IsSystem:      false,
-			Category:      models.CategoryUser,
-			LastScannedAt: time.Now(),
+			Dev:           dev,
+			Extension:     ext,
+			ParentPath:    filepath.Dir(filepath.Clean(origPath)),
+			IsSystem:      isSys,
+			Category:      cat,
+			LastScannedAt: now,
 		}
 		_ = e.db.UpsertFileBatch(ctx, []models.FileMetadata{meta})
 	}
 
-	_ = stat
 	return logEntry, nil
+}
+
+// escapeTrashPath escapes each path segment per FreeDesktop.org XDG Trash specification while preserving '/'.
+func escapeTrashPath(path string) string {
+	clean := filepath.ToSlash(filepath.Clean(path))
+	parts := strings.Split(clean, "/")
+	for i, part := range parts {
+		parts[i] = url.PathEscape(part)
+	}
+	return strings.Join(parts, "/")
 }
 
 // moveFile moves a file across filesystems safely (falls back to copy+delete on cross-device link).
@@ -392,20 +414,29 @@ func copyAndDelete(src, dst string) error {
 	if err != nil {
 		return fmt.Errorf("failed to create destination for copy: %w", err)
 	}
-	defer dstFile.Close()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(dst)
+		}
+	}()
 
 	// 64 KB buffer
 	buf := make([]byte, 64*1024)
 	if _, err := io.CopyBuffer(dstFile, srcFile, buf); err != nil {
+		_ = dstFile.Close()
 		return fmt.Errorf("failed to copy data: %w", err)
 	}
 
 	if err := dstFile.Sync(); err != nil {
+		_ = dstFile.Close()
 		return fmt.Errorf("failed to sync destination: %w", err)
 	}
 
-	srcFile.Close()
-	dstFile.Close()
+	if err := dstFile.Close(); err != nil {
+		return fmt.Errorf("failed to close destination: %w", err)
+	}
+	cleanup = false
 
 	// Delete source after successful copy
 	return os.Remove(src)

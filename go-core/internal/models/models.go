@@ -34,6 +34,7 @@ type FileMetadata struct {
 	Mtime            time.Time    `json:"mtime"`              // Last modification time
 	Atime            time.Time    `json:"atime"`              // Last access time (Linux atime/relatime)
 	Inode            uint64       `json:"inode"`              // Linux filesystem Inode number (identifies hardlinks)
+	Dev              uint64       `json:"dev"`                // Linux device ID (disambiguates inodes across filesystems)
 	Extension        string       `json:"extension"`          // Lowercase file extension (e.g. ".log", ".mp4")
 	ContentHash      string       `json:"content_hash"`       // SHA-256 hexadecimal digest (populated during Phase 2)
 	DuplicateGroupID string       `json:"duplicate_group_id"` // Duplicate cluster ID (Fix 4)
@@ -179,14 +180,16 @@ const (
 )
 
 // ActionLog represents a persistent record of any executed deletion/trash action.
-// Every destructive action is audited here BEFORE filesystem mutation occurs.
+// Every destructive action is audited here and preserved even after restoration.
 type ActionLog struct {
 	ID            int64      `json:"id"`
 	FilePath      string     `json:"file_path"`       // Original absolute path
 	ActionMode    ActionMode `json:"action_mode"`     // "trash" or "permanent"
 	TrashedToPath *string    `json:"trashed_to_path"` // Target path if trashed; nil if permanent
 	FileSize      int64      `json:"file_size"`       // Size of affected file
+	Status        string     `json:"status"`          // "completed" or "restored"
 	PerformedAt   time.Time  `json:"performed_at"`    // Timestamp of execution
+	RestoredAt    *time.Time `json:"restored_at,omitempty"`
 }
 
 // ActionRequest defines the payload for executing a cleanup action.
@@ -226,6 +229,16 @@ type DuplicateBreakdownResponse struct {
 	Extensions       []ExtensionBreakdownItem `json:"extensions"`
 	Directories      []DirBreakdownItem       `json:"directories"`
 	TotalWastedBytes int64                    `json:"total_wasted_bytes"`
+}
+
+// DiskUsage represents real partition capacity metrics from syscall.Statfs.
+type DiskUsage struct {
+	Path        string  `json:"path"`
+	TotalBytes  uint64  `json:"total_bytes"`
+	FreeBytes   uint64  `json:"free_bytes"`
+	AvailBytes  uint64  `json:"avail_bytes"`
+	UsedBytes   uint64  `json:"used_bytes"`
+	UsedPercent float64 `json:"used_percent"`
 }
 
 // StaleBreakdownResponse wraps stale file extension breakdowns.

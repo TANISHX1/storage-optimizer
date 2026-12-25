@@ -94,6 +94,14 @@ func (d *DB) applyPragmas() error {
 }
 
 func (d *DB) applySchema(schemaPath string) error {
+	var schemaSQL string
+	if schemaPath != "" {
+		if data, err := os.ReadFile(schemaPath); err == nil && len(strings.TrimSpace(string(data))) > 0 {
+			schemaSQL = string(data)
+		}
+	}
+
+	// Ensure base tables exist (using canonical schema.sql when provided).
 	baseSQL := `
 	CREATE TABLE IF NOT EXISTS files (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -102,6 +110,7 @@ func (d *DB) applySchema(schemaPath string) error {
 		mtime INTEGER NOT NULL,
 		atime INTEGER,
 		inode INTEGER,
+		dev INTEGER DEFAULT 0,
 		extension TEXT,
 		content_hash TEXT,
 		duplicate_group_id TEXT,
@@ -111,16 +120,43 @@ func (d *DB) applySchema(schemaPath string) error {
 		category TEXT DEFAULT 'user',
 		last_scanned_at INTEGER NOT NULL
 	);
+	CREATE TABLE IF NOT EXISTS scan_snapshots (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		scanned_at INTEGER NOT NULL,
+		root_path TEXT NOT NULL,
+		total_files INTEGER,
+		total_bytes INTEGER
+	);
+	CREATE TABLE IF NOT EXISTS actions_log (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		file_path TEXT NOT NULL,
+		action_mode TEXT NOT NULL,
+		trashed_to_path TEXT,
+		file_size INTEGER,
+		status TEXT DEFAULT 'completed',
+		performed_at INTEGER NOT NULL,
+		restored_at INTEGER
+	);
 	`
 	if _, err := d.Conn.Exec(baseSQL); err != nil {
-		return fmt.Errorf("failed to create base files table: %w", err)
+		return fmt.Errorf("failed to create base tables: %w", err)
 	}
 
-	// Safe idempotent migrations for existing database files
-	_, _ = d.Conn.Exec("ALTER TABLE files ADD COLUMN is_system INTEGER DEFAULT 0;")
-	_, _ = d.Conn.Exec("ALTER TABLE files ADD COLUMN category TEXT DEFAULT 'user';")
-	_, _ = d.Conn.Exec("ALTER TABLE files ADD COLUMN duplicate_group_id TEXT;")
-	_, _ = d.Conn.Exec("ALTER TABLE files ADD COLUMN parent_path TEXT;")
+	// Safe idempotent migrations for existing database files.
+	migrations := []string{
+		"ALTER TABLE files ADD COLUMN is_system INTEGER DEFAULT 0;",
+		"ALTER TABLE files ADD COLUMN category TEXT DEFAULT 'user';",
+		"ALTER TABLE files ADD COLUMN duplicate_group_id TEXT;",
+		"ALTER TABLE files ADD COLUMN parent_path TEXT;",
+		"ALTER TABLE files ADD COLUMN dev INTEGER DEFAULT 0;",
+		"ALTER TABLE actions_log ADD COLUMN status TEXT DEFAULT 'completed';",
+		"ALTER TABLE actions_log ADD COLUMN restored_at INTEGER;",
+	}
+	for _, m := range migrations {
+		if _, err := d.Conn.Exec(m); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+			return fmt.Errorf("migration failed %q: %w", m, err)
+		}
+	}
 
 	indexSQL := `
 	CREATE INDEX IF NOT EXISTS idx_files_size ON files(size);
@@ -132,34 +168,28 @@ func (d *DB) applySchema(schemaPath string) error {
 	CREATE INDEX IF NOT EXISTS idx_files_category ON files(category);
 	CREATE INDEX IF NOT EXISTS idx_files_dup_ext ON files(duplicate_group_id, extension);
 	CREATE INDEX IF NOT EXISTS idx_files_stale_score_ext ON files(staleness_score, extension);
-
-	CREATE TABLE IF NOT EXISTS scan_snapshots (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		scanned_at INTEGER NOT NULL,
-		root_path TEXT NOT NULL,
-		total_files INTEGER,
-		total_bytes INTEGER
-	);
-
 	CREATE INDEX IF NOT EXISTS idx_snapshots_scanned_at ON scan_snapshots(scanned_at);
 	CREATE INDEX IF NOT EXISTS idx_snapshots_root ON scan_snapshots(root_path);
-
-	CREATE TABLE IF NOT EXISTS actions_log (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		file_path TEXT NOT NULL,
-		action_mode TEXT NOT NULL,
-		trashed_to_path TEXT,
-		file_size INTEGER,
-		performed_at INTEGER NOT NULL
-	);
-
 	CREATE INDEX IF NOT EXISTS idx_actions_performed_at ON actions_log(performed_at);
 	`
+	if schemaSQL != "" {
+		// Execute schema.sql as well so canonical CREATE IF NOT EXISTS statements stay exercised.
+		if _, err := d.Conn.Exec(schemaSQL); err != nil {
+			return fmt.Errorf("failed to apply schema file %q: %w", schemaPath, err)
+		}
+		return nil
+	}
 	if _, err := d.Conn.Exec(indexSQL); err != nil {
 		return fmt.Errorf("failed to apply schema indexes: %w", err)
 	}
 
 	return nil
+}
+
+// escapeLike escapes SQLite LIKE wildcards using '\' as the escape character.
+func escapeLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
 }
 
 func (d *DB) Close() error {
@@ -184,11 +214,11 @@ func (d *DB) BatchWriter(
 	ticker := time.NewTicker(flushInterval)
 	defer ticker.Stop()
 
-	flush := func() {
+	flush := func(flushCtx context.Context) {
 		if len(buffer) == 0 {
 			return
 		}
-		if err := d.UpsertFileBatch(ctx, buffer); err != nil {
+		if err := d.UpsertFileBatch(flushCtx, buffer); err != nil {
 			select {
 			case errChan <- err:
 			default:
@@ -200,21 +230,26 @@ func (d *DB) BatchWriter(
 	for {
 		select {
 		case <-ctx.Done():
-			flush()
+			// Use a fresh short-lived context so buffered records aren't dropped on cancellation.
+			flushCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			flush(flushCtx)
+			cancel()
 			return
 
 		case meta, ok := <-inChan:
 			if !ok {
-				flush()
+				flushCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				flush(flushCtx)
+				cancel()
 				return
 			}
 			buffer = append(buffer, meta)
 			if len(buffer) >= batchSize {
-				flush()
+				flush(ctx)
 			}
 
 		case <-ticker.C:
-			flush()
+			flush(ctx)
 		}
 	}
 }
@@ -237,8 +272,8 @@ func (d *DB) UpsertFileBatch(ctx context.Context, files []models.FileMetadata) e
 
 	query := `
 	INSERT INTO files (
-		path, size, mtime, atime, inode, extension, content_hash, duplicate_group_id, parent_path, staleness_score, is_system, category, last_scanned_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		path, size, mtime, atime, inode, dev, extension, content_hash, duplicate_group_id, parent_path, staleness_score, is_system, category, last_scanned_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(path) DO UPDATE SET
 		content_hash = CASE 
 			WHEN files.mtime != excluded.mtime OR files.size != excluded.size THEN NULL 
@@ -256,6 +291,7 @@ func (d *DB) UpsertFileBatch(ctx context.Context, files []models.FileMetadata) e
 		mtime = excluded.mtime,
 		atime = excluded.atime,
 		inode = excluded.inode,
+		dev = excluded.dev,
 		extension = excluded.extension,
 		parent_path = excluded.parent_path,
 		is_system = excluded.is_system,
@@ -300,6 +336,7 @@ func (d *DB) UpsertFileBatch(ctx context.Context, files []models.FileMetadata) e
 			f.Mtime.Unix(),
 			f.Atime.Unix(),
 			f.Inode,
+			f.Dev,
 			f.Extension,
 			contentHash,
 			dupGroupID,
@@ -322,45 +359,56 @@ func (d *DB) UpsertFileBatch(ctx context.Context, files []models.FileMetadata) e
 }
 
 // PruneDeletedFiles detects and purges records in SQLite under rootPath that were deleted on disk.
+// Filesystem os.Lstat calls run outside d.mu so concurrent readers aren't stalled.
 func (d *DB) PruneDeletedFiles(ctx context.Context, rootPath string, scanStartTime time.Time) (int64, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
 	cleanRoot := filepath.Clean(rootPath)
+	likePrefix := escapeLike(cleanRoot) + "/%"
 
-	query := `
-	SELECT id, path FROM files
-	WHERE (path = ? OR path LIKE ? || '/%') AND last_scanned_at < ?;
-	`
-
-	rows, err := d.Conn.QueryContext(ctx, query, cleanRoot, cleanRoot, scanStartTime.Unix())
-	if err != nil {
-		return 0, fmt.Errorf("failed to query stale deletion candidates: %w", err)
-	}
-	defer rows.Close()
-
-	type StaleFile struct {
+	type staleFile struct {
 		ID   int64
 		Path string
 	}
 
-	var candidates []StaleFile
+	d.mu.RLock()
+	query := `
+	SELECT id, path FROM files
+	WHERE (path = ? OR path LIKE ? ESCAPE '\') AND last_scanned_at < ?;
+	`
+	rows, err := d.Conn.QueryContext(ctx, query, cleanRoot, likePrefix, scanStartTime.Unix())
+	if err != nil {
+		d.mu.RUnlock()
+		return 0, fmt.Errorf("failed to query stale deletion candidates: %w", err)
+	}
+
+	var candidates []staleFile
 	for rows.Next() {
-		var sf StaleFile
+		var sf staleFile
 		if err := rows.Scan(&sf.ID, &sf.Path); err != nil {
+			rows.Close()
+			d.mu.RUnlock()
 			return 0, fmt.Errorf("failed to scan candidate stale file: %w", err)
 		}
 		candidates = append(candidates, sf)
 	}
+	rowsErr := rows.Err()
+	rows.Close()
+	d.mu.RUnlock()
 
+	if rowsErr != nil {
+		return 0, fmt.Errorf("failed iterating stale deletion candidates: %w", rowsErr)
+	}
 	if len(candidates) == 0 {
 		return 0, nil
 	}
 
+	// Run lstat outside any DB lock.
 	var idsToDelete []int64
 	for _, c := range candidates {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
 		_, err := os.Lstat(c.Path)
-		if os.IsNotExist(err) || err != nil {
+		if os.IsNotExist(err) {
 			idsToDelete = append(idsToDelete, c.ID)
 		}
 	}
@@ -368,6 +416,9 @@ func (d *DB) PruneDeletedFiles(ctx context.Context, rootPath string, scanStartTi
 	if len(idsToDelete) == 0 {
 		return 0, nil
 	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
 
 	tx, err := d.Conn.BeginTx(ctx, nil)
 	if err != nil {
@@ -545,47 +596,59 @@ func (d *DB) BatchUpdateContentHashes(ctx context.Context, updates []models.File
 	return tx.Commit()
 }
 
-// AssignDuplicateGroups updates duplicate_group_id for all duplicate clusters in SQLite using fast temporary table indexing.
+// AssignDuplicateGroups updates duplicate_group_id for all duplicate clusters atomically in SQLite.
 func (d *DB) AssignDuplicateGroups(ctx context.Context) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	fastAssignSQL := `
-	CREATE TEMP TABLE IF NOT EXISTS temp_active_dup_hashes AS
-	SELECT content_hash 
-	FROM files 
-	WHERE content_hash IS NOT NULL AND content_hash != '' 
-	GROUP BY content_hash, size 
-	HAVING COUNT(*) > 1;
+	tx, err := d.Conn.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin duplicate assignment transaction: %w", err)
+	}
+	defer tx.Rollback()
 
-	CREATE INDEX IF NOT EXISTS temp_active_dup_idx ON temp_active_dup_hashes(content_hash);
-
-	UPDATE files SET duplicate_group_id = NULL
-	WHERE duplicate_group_id IS NOT NULL 
-	  AND duplicate_group_id NOT IN (SELECT content_hash FROM temp_active_dup_hashes);
-
-	UPDATE files SET duplicate_group_id = content_hash
-	WHERE content_hash IS NOT NULL AND content_hash != ''
-	  AND content_hash IN (SELECT content_hash FROM temp_active_dup_hashes);
-
-	DROP TABLE IF EXISTS temp_active_dup_hashes;
-	`
-	if _, err := d.Conn.ExecContext(ctx, fastAssignSQL); err != nil {
-		return fmt.Errorf("failed to assign duplicate group IDs: %w", err)
+	stmts := []string{
+		`DROP TABLE IF EXISTS temp_active_dup_hashes;`,
+		`CREATE TEMP TABLE temp_active_dup_hashes AS
+			SELECT content_hash, size
+			FROM files
+			WHERE content_hash IS NOT NULL AND content_hash != '' AND size > 0
+			GROUP BY content_hash, size
+			HAVING COUNT(*) > 1;`,
+		`CREATE INDEX temp_active_dup_idx ON temp_active_dup_hashes(content_hash, size);`,
+		`UPDATE files SET duplicate_group_id = NULL
+			WHERE duplicate_group_id IS NOT NULL
+			  AND NOT EXISTS (
+				SELECT 1 FROM temp_active_dup_hashes t
+				WHERE t.content_hash = files.content_hash AND t.size = files.size
+			  );`,
+		`UPDATE files SET duplicate_group_id = content_hash
+			WHERE content_hash IS NOT NULL AND content_hash != ''
+			  AND EXISTS (
+				SELECT 1 FROM temp_active_dup_hashes t
+				WHERE t.content_hash = files.content_hash AND t.size = files.size
+			  );`,
+		`DROP TABLE IF EXISTS temp_active_dup_hashes;`,
+	}
+	for _, s := range stmts {
+		if _, err := tx.ExecContext(ctx, s); err != nil {
+			return fmt.Errorf("failed to assign duplicate group IDs: %w", err)
+		}
 	}
 
-	return nil
+	return tx.Commit()
 }
 
 func (d *DB) backfillMissingColumns(ctx context.Context) {
-	var unassignedDups int
+	d.mu.RLock()
+	var unassignedDups, missingParents int
 	_ = d.Conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM files WHERE duplicate_group_id IS NULL AND content_hash IS NOT NULL AND content_hash != ''").Scan(&unassignedDups)
+	_ = d.Conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM files WHERE parent_path IS NULL OR parent_path = ''").Scan(&missingParents)
+	d.mu.RUnlock()
+
 	if unassignedDups > 0 {
 		_ = d.AssignDuplicateGroups(ctx)
 	}
-
-	var missingParents int
-	_ = d.Conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM files WHERE parent_path IS NULL OR parent_path = ''").Scan(&missingParents)
 	if missingParents > 0 {
 		_ = d.syncBackfillParentPaths(ctx)
 	}
@@ -599,7 +662,6 @@ func (d *DB) syncBackfillParentPaths(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
 
 	type Item struct {
 		id   int64
@@ -940,68 +1002,43 @@ func (d *DB) GetDuplicateBreakdown(ctx context.Context) (*models.DuplicateBreakd
 		Directories: []models.DirBreakdownItem{},
 	}
 
-	// 1. Extension Breakdown for duplicate files (Check duplicate_group_id first, fallback to size collision)
+	// 1. Extension Breakdown for duplicate files (hardlink-aware wasted bytes per extension)
 	extQuery := `
-	SELECT 
-		CASE WHEN extension = '' THEN 'no extension' ELSE LOWER(extension) END as ext,
-		COUNT(*) as cnt,
-		COALESCE(SUM(size), 0) as total_size
-	FROM files
-	WHERE duplicate_group_id IS NOT NULL AND duplicate_group_id != ''
+	SELECT ext, SUM(copies) as cnt, SUM(wasted) as wasted_size FROM (
+		SELECT
+			CASE WHEN extension = '' THEN 'no extension' ELSE LOWER(extension) END as ext,
+			COUNT(*) as copies,
+			CASE WHEN COUNT(DISTINCT CASE WHEN inode > 0 THEN inode ELSE id END) > 1
+			     THEN (COUNT(DISTINCT CASE WHEN inode > 0 THEN inode ELSE id END) - 1) * size
+			     ELSE 0 END as wasted
+		FROM files
+		WHERE duplicate_group_id IS NOT NULL AND duplicate_group_id != ''
+		GROUP BY duplicate_group_id, size, ext
+	)
 	GROUP BY ext
-	ORDER BY total_size DESC
+	HAVING wasted_size > 0
+	ORDER BY wasted_size DESC
 	LIMIT 10;
 	`
 	rows, err := d.Conn.QueryContext(ctx, extQuery)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query duplicate extension breakdown: %w", err)
+	}
 	var grandTotal int64
 	extItems := []models.ExtensionBreakdownItem{}
-	if err == nil {
-		for rows.Next() {
-			var ext string
-			var count, totalSize int64
-			if err := rows.Scan(&ext, &count, &totalSize); err == nil {
-				extItems = append(extItems, models.ExtensionBreakdownItem{
-					Extension:  ext,
-					Count:      count,
-					TotalBytes: totalSize,
-				})
-				grandTotal += totalSize
-			}
-		}
-		rows.Close()
-	}
-
-	// Fallback to size collisions if dedup has not populated duplicate_group_id yet
-	if len(extItems) == 0 {
-		fallbackQuery := `
-		SELECT 
-			CASE WHEN extension = '' THEN 'no extension' ELSE LOWER(extension) END as ext,
-			COUNT(*) as cnt,
-			COALESCE(SUM(size), 0) as total_size
-		FROM files
-		WHERE size > 0 AND size IN (
-			SELECT size FROM files WHERE size > 0 GROUP BY size HAVING COUNT(*) > 1
-		)
-		GROUP BY ext
-		ORDER BY total_size DESC
-		LIMIT 10;
-		`
-		if fRows, err := d.Conn.QueryContext(ctx, fallbackQuery); err == nil {
-			for fRows.Next() {
-				var ext string
-				var count, totalSize int64
-				if err := fRows.Scan(&ext, &count, &totalSize); err == nil {
-					extItems = append(extItems, models.ExtensionBreakdownItem{
-						Extension:  ext,
-						Count:      count,
-						TotalBytes: totalSize,
-					})
-					grandTotal += totalSize
-				}
-			}
-			fRows.Close()
+	for rows.Next() {
+		var ext string
+		var count, totalSize int64
+		if err := rows.Scan(&ext, &count, &totalSize); err == nil {
+			extItems = append(extItems, models.ExtensionBreakdownItem{
+				Extension:  ext,
+				Count:      count,
+				TotalBytes: totalSize,
+			})
+			grandTotal += totalSize
 		}
 	}
+	rows.Close()
 
 	if grandTotal > 0 {
 		for i := range extItems {
@@ -1166,19 +1203,20 @@ func (d *DB) BrowseDirectory(ctx context.Context, dirPath string) (*models.Direc
 	}
 	fRows.Close()
 
-	// 2. Query direct subdirectories under cleanDir from database
+	// 2. Query direct subdirectories under cleanDir from database (escaped LIKE)
 	prefix := cleanDir
 	if !strings.HasSuffix(prefix, "/") {
 		prefix += "/"
 	}
+	likePrefix := escapeLike(prefix) + "%"
 
 	dirsQuery := `
 	SELECT parent_path, COUNT(*), COALESCE(SUM(size), 0), MAX(mtime)
 	FROM files
-	WHERE parent_path LIKE ? || '%'
+	WHERE parent_path LIKE ? ESCAPE '\'
 	GROUP BY parent_path;
 	`
-	dRows, err := d.Conn.QueryContext(ctx, dirsQuery, prefix)
+	dRows, err := d.Conn.QueryContext(ctx, dirsQuery, likePrefix)
 	if err != nil {
 		return nil, fmt.Errorf("failed to browse subdirectories in %q: %w", cleanDir, err)
 	}
@@ -1287,7 +1325,7 @@ func (d *DB) RecordSnapshot(ctx context.Context, rootPath string, totalFiles int
 	return res.LastInsertId()
 }
 
-// GetSnapshots retrieves historical scan snapshots for time-series analytics (Sahil - Day 7).
+// GetSnapshots retrieves the most recent scan snapshots ordered chronologically (oldest -> newest).
 func (d *DB) GetSnapshots(ctx context.Context, limit int) ([]models.ScanSnapshot, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -1298,9 +1336,13 @@ func (d *DB) GetSnapshots(ctx context.Context, limit int) ([]models.ScanSnapshot
 
 	query := `
 	SELECT id, scanned_at, root_path, total_files, total_bytes
-	FROM scan_snapshots
-	ORDER BY scanned_at ASC
-	LIMIT ?;
+	FROM (
+		SELECT id, scanned_at, root_path, total_files, total_bytes
+		FROM scan_snapshots
+		ORDER BY scanned_at DESC, id DESC
+		LIMIT ?
+	)
+	ORDER BY scanned_at ASC, id ASC;
 	`
 
 	rows, err := d.Conn.QueryContext(ctx, query, limit)
@@ -1323,7 +1365,7 @@ func (d *DB) GetSnapshots(ctx context.Context, limit int) ([]models.ScanSnapshot
 	return snapshots, rows.Err()
 }
 
-// GetSnapshotsByRoot retrieves snapshots for a specific root directory.
+// GetSnapshotsByRoot retrieves the most recent snapshots for a specific root directory in chronological order.
 func (d *DB) GetSnapshotsByRoot(ctx context.Context, rootPath string, limit int) ([]models.ScanSnapshot, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -1331,16 +1373,22 @@ func (d *DB) GetSnapshotsByRoot(ctx context.Context, rootPath string, limit int)
 	if limit <= 0 {
 		limit = 50
 	}
+	cleanRoot := filepath.Clean(rootPath)
+	likePrefix := escapeLike(cleanRoot) + "/%"
 
 	query := `
 	SELECT id, scanned_at, root_path, total_files, total_bytes
-	FROM scan_snapshots
-	WHERE root_path = ? OR root_path LIKE ? || '%'
-	ORDER BY scanned_at ASC
-	LIMIT ?;
+	FROM (
+		SELECT id, scanned_at, root_path, total_files, total_bytes
+		FROM scan_snapshots
+		WHERE root_path = ? OR root_path LIKE ? ESCAPE '\'
+		ORDER BY scanned_at DESC, id DESC
+		LIMIT ?
+	)
+	ORDER BY scanned_at ASC, id ASC;
 	`
 
-	rows, err := d.Conn.QueryContext(ctx, query, rootPath, rootPath, limit)
+	rows, err := d.Conn.QueryContext(ctx, query, cleanRoot, likePrefix, limit)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query snapshots by root: %w", err)
 	}
@@ -1360,6 +1408,28 @@ func (d *DB) GetSnapshotsByRoot(ctx context.Context, rootPath string, limit int)
 	return snapshots, rows.Err()
 }
 
+// GetScannedRoots returns distinct root directories recorded in scan_snapshots.
+func (d *DB) GetScannedRoots(ctx context.Context) ([]string, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	rows, err := d.Conn.QueryContext(ctx, `SELECT DISTINCT root_path FROM scan_snapshots ORDER BY root_path ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query scanned roots: %w", err)
+	}
+	defer rows.Close()
+
+	var roots []string
+	for rows.Next() {
+		var r string
+		if err := rows.Scan(&r); err != nil {
+			return nil, err
+		}
+		roots = append(roots, r)
+	}
+	return roots, rows.Err()
+}
+
 // GetTotalStats returns aggregated metrics from the files table.
 func (d *DB) GetTotalStats(ctx context.Context) (totalFiles int64, totalBytes int64, err error) {
 	d.mu.RLock()
@@ -1374,7 +1444,10 @@ func (d *DB) GetTotalStats(ctx context.Context) (totalFiles int64, totalBytes in
 func (d *DB) GetCategoryBreakdown(ctx context.Context) ([]models.CategoryBreakdown, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
+	return d.getCategoryBreakdownLocked(ctx)
+}
 
+func (d *DB) getCategoryBreakdownLocked(ctx context.Context) ([]models.CategoryBreakdown, error) {
 	query := `
 	SELECT COALESCE(category, 'user'), COUNT(*), COALESCE(SUM(size), 0)
 	FROM files
@@ -1416,35 +1489,42 @@ func (d *DB) GetStorageStats(ctx context.Context) (*models.StorageStats, error) 
 		return nil, fmt.Errorf("failed to query file totals: %w", err)
 	}
 
-	// Total duplicate groups, copies & wasted bytes using precomputed duplicate_group_id index
+	// Hardlink-aware wasted bytes matching GetDuplicateGroupsPaginated exactly.
 	dupRow := d.Conn.QueryRowContext(ctx, `
-		SELECT COUNT(*), COALESCE(SUM(wasted), 0), COALESCE(SUM(copies), 0) FROM (
-			SELECT (COUNT(*) - 1) * size as wasted, COUNT(*) as copies
+		SELECT COUNT(*), COALESCE(SUM(CASE WHEN wasted > 0 THEN wasted ELSE 0 END), 0), COALESCE(SUM(copies), 0) FROM (
+			SELECT (COUNT(DISTINCT CASE WHEN inode > 0 THEN inode ELSE id END) - 1) * size as wasted, COUNT(*) as copies
 			FROM files
 			WHERE duplicate_group_id IS NOT NULL AND duplicate_group_id != ''
 			GROUP BY duplicate_group_id, size
 		);
 	`)
-	_ = dupRow.Scan(&stats.TotalDuplicates, &stats.TotalWastedBytes, &stats.TotalDuplicateFiles)
+	if err := dupRow.Scan(&stats.TotalDuplicates, &stats.TotalWastedBytes, &stats.TotalDuplicateFiles); err != nil {
+		return nil, fmt.Errorf("failed to query duplicate stats: %w", err)
+	}
 
-	// Total inactive stale files (30+ days threshold)
+	// Total inactive stale files (30+ days threshold, aligned with default min_score=0.05)
 	cutoff30 := time.Now().AddDate(0, 0, -30).Unix()
 	staleRow := d.Conn.QueryRowContext(ctx, `
 		SELECT COUNT(*), COALESCE(SUM(size), 0)
 		FROM files
-		WHERE mtime <= ? AND staleness_score >= 0.01;
+		WHERE mtime <= ? AND staleness_score >= 0.05;
 	`, cutoff30)
-	_ = staleRow.Scan(&stats.TotalStaleFiles, &stats.TotalStaleBytes)
+	if err := staleRow.Scan(&stats.TotalStaleFiles, &stats.TotalStaleBytes); err != nil {
+		return nil, fmt.Errorf("failed to query stale stats: %w", err)
+	}
 
 	// Total snapshots
 	snapRow := d.Conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM scan_snapshots")
-	_ = snapRow.Scan(&stats.TotalSnapshots)
-
-	// Category breakdown
-	catList, err := d.GetCategoryBreakdown(ctx)
-	if err == nil {
-		stats.Categories = catList
+	if err := snapRow.Scan(&stats.TotalSnapshots); err != nil {
+		return nil, fmt.Errorf("failed to query snapshot count: %w", err)
 	}
+
+	// Call locked helper to avoid recursive RLock() deadlock.
+	catList, err := d.getCategoryBreakdownLocked(ctx)
+	if err != nil {
+		return nil, err
+	}
+	stats.Categories = catList
 
 	return stats, nil
 }
@@ -1477,7 +1557,7 @@ func (d *DB) GetFileByID(ctx context.Context, id int64) (*models.FileMetadata, e
 
 func (d *DB) getFileByIDLocked(ctx context.Context, id int64) (*models.FileMetadata, error) {
 	query := `
-	SELECT id, path, size, mtime, atime, inode, extension, COALESCE(content_hash, ''), COALESCE(duplicate_group_id, ''), COALESCE(parent_path, ''), COALESCE(staleness_score, 0.0), is_system, category, last_scanned_at
+	SELECT id, path, size, mtime, atime, inode, COALESCE(dev, 0), extension, COALESCE(content_hash, ''), COALESCE(duplicate_group_id, ''), COALESCE(parent_path, ''), COALESCE(staleness_score, 0.0), is_system, category, last_scanned_at
 	FROM files
 	WHERE id = ?;
 	`
@@ -1495,6 +1575,7 @@ func (d *DB) getFileByIDLocked(ctx context.Context, id int64) (*models.FileMetad
 		&mtimeSec,
 		&atimeSec,
 		&f.Inode,
+		&f.Dev,
 		&f.Extension,
 		&hash,
 		&dupGroup,
@@ -1532,14 +1613,14 @@ func (d *DB) DeleteFileByID(ctx context.Context, id int64) error {
 	return err
 }
 
-// LogAction inserts an immutable record into actions_log before or after a filesystem mutation.
+// LogAction inserts an immutable record into actions_log.
 func (d *DB) LogAction(ctx context.Context, filePath string, mode models.ActionMode, trashedToPath *string, fileSize int64) (int64, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
 	query := `
-	INSERT INTO actions_log (file_path, action_mode, trashed_to_path, file_size, performed_at)
-	VALUES (?, ?, ?, ?, ?);
+	INSERT INTO actions_log (file_path, action_mode, trashed_to_path, file_size, status, performed_at)
+	VALUES (?, ?, ?, ?, 'completed', ?);
 	`
 	now := time.Now().Unix()
 	var tPath sql.NullString
@@ -1555,13 +1636,23 @@ func (d *DB) LogAction(ctx context.Context, filePath string, mode models.ActionM
 	return res.LastInsertId()
 }
 
+// MarkActionRestored marks a trash audit log entry as restored without deleting audit history.
+func (d *DB) MarkActionRestored(ctx context.Context, id int64) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	now := time.Now().Unix()
+	_, err := d.Conn.ExecContext(ctx, `UPDATE actions_log SET status = 'restored', restored_at = ? WHERE id = ?`, now, id)
+	return err
+}
+
 // GetActionLogByID retrieves a specific action log record.
 func (d *DB) GetActionLogByID(ctx context.Context, id int64) (*models.ActionLog, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
 	query := `
-	SELECT id, file_path, action_mode, trashed_to_path, file_size, performed_at
+	SELECT id, file_path, action_mode, trashed_to_path, file_size, COALESCE(status, 'completed'), performed_at, restored_at
 	FROM actions_log
 	WHERE id = ?;
 	`
@@ -1569,10 +1660,11 @@ func (d *DB) GetActionLogByID(ctx context.Context, id int64) (*models.ActionLog,
 
 	var l models.ActionLog
 	var trashedPath sql.NullString
+	var restoredSec sql.NullInt64
 	var perfSec int64
 	var mode string
 
-	if err := row.Scan(&l.ID, &l.FilePath, &mode, &trashedPath, &l.FileSize, &perfSec); err != nil {
+	if err := row.Scan(&l.ID, &l.FilePath, &mode, &trashedPath, &l.FileSize, &l.Status, &perfSec, &restoredSec); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
 		}
@@ -1583,10 +1675,14 @@ func (d *DB) GetActionLogByID(ctx context.Context, id int64) (*models.ActionLog,
 		l.TrashedToPath = &trashedPath.String
 	}
 	l.PerformedAt = time.Unix(perfSec, 0)
+	if restoredSec.Valid {
+		rt := time.Unix(restoredSec.Int64, 0)
+		l.RestoredAt = &rt
+	}
 	return &l, nil
 }
 
-// DeleteActionLog removes an action log entry (e.g. after successful restoration).
+// DeleteActionLog is retained for compatibility; Restore now uses MarkActionRestored to preserve audit immutability.
 func (d *DB) DeleteActionLog(ctx context.Context, id int64) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -1605,9 +1701,9 @@ func (d *DB) GetActionLogs(ctx context.Context, limit int) ([]models.ActionLog, 
 	}
 
 	query := `
-	SELECT id, file_path, action_mode, trashed_to_path, file_size, performed_at
+	SELECT id, file_path, action_mode, trashed_to_path, file_size, COALESCE(status, 'completed'), performed_at, restored_at
 	FROM actions_log
-	ORDER BY performed_at DESC
+	ORDER BY performed_at DESC, id DESC
 	LIMIT ?;
 	`
 	rows, err := d.Conn.QueryContext(ctx, query, limit)
@@ -1620,10 +1716,11 @@ func (d *DB) GetActionLogs(ctx context.Context, limit int) ([]models.ActionLog, 
 	for rows.Next() {
 		var l models.ActionLog
 		var trashedPath sql.NullString
+		var restoredSec sql.NullInt64
 		var perfSec int64
 		var mode string
 
-		if err := rows.Scan(&l.ID, &l.FilePath, &mode, &trashedPath, &l.FileSize, &perfSec); err != nil {
+		if err := rows.Scan(&l.ID, &l.FilePath, &mode, &trashedPath, &l.FileSize, &l.Status, &perfSec, &restoredSec); err != nil {
 			return nil, fmt.Errorf("failed to scan action log row: %w", err)
 		}
 		l.ActionMode = models.ActionMode(mode)
@@ -1631,6 +1728,10 @@ func (d *DB) GetActionLogs(ctx context.Context, limit int) ([]models.ActionLog, 
 			l.TrashedToPath = &trashedPath.String
 		}
 		l.PerformedAt = time.Unix(perfSec, 0)
+		if restoredSec.Valid {
+			rt := time.Unix(restoredSec.Int64, 0)
+			l.RestoredAt = &rt
+		}
 		logs = append(logs, l)
 	}
 	return logs, rows.Err()

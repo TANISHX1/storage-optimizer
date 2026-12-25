@@ -68,6 +68,8 @@ func New(cfg ScanConfig) *Scanner {
 }
 
 // Scan traverses the configured root path, streaming discovered FileMetadata into outChan.
+// Uses a mutex/cond-backed work queue instead of a fixed-size self-feeding channel
+// so workers can never self-deadlock on wide/deep directory trees.
 func (s *Scanner) Scan(ctx context.Context, outChan chan<- models.FileMetadata) (Stats, error) {
 	startTime := time.Now()
 
@@ -84,59 +86,52 @@ func (s *Scanner) Scan(ctx context.Context, outChan chan<- models.FileMetadata) 
 		return s.stats, fmt.Errorf("specified root path %q is not a directory", absRoot)
 	}
 
-	dirChan := make(chan string, 10000)
+	q := &dirQueue{items: []string{absRoot}}
+	q.cond = sync.NewCond(&q.mu)
 
-	var activeTasks int64
-	atomic.AddInt64(&activeTasks, 1)
-	dirChan <- absRoot
+	// Wake all workers if context is canceled.
+	stopWake := context.AfterFunc(ctx, func() {
+		q.mu.Lock()
+		q.closed = true
+		q.cond.Broadcast()
+		q.mu.Unlock()
+	})
+	defer stopWake()
 
 	var (
 		filesScanned int64
 		dirsScanned  int64
 		totalBytes   int64
 		errorsCount  int64
+		active       int64
 		workerWg     sync.WaitGroup
 	)
 
 	for w := 0; w < s.config.NumWorkers; w++ {
 		workerWg.Add(1)
-		go func(workerID int) {
+		go func() {
 			defer workerWg.Done()
 
 			for {
-				select {
-				case <-ctx.Done():
+				dirPath, ok := q.pop(ctx, &active)
+				if !ok {
 					return
-
-				case currentDir, ok := <-dirChan:
-					if !ok {
-						return
-					}
-
-					s.processDirectory(
-						ctx,
-						currentDir,
-						startTime,
-						dirChan,
-						outChan,
-						&activeTasks,
-						&filesScanned,
-						&dirsScanned,
-						&totalBytes,
-						&errorsCount,
-					)
-
-					remaining := atomic.AddInt64(&activeTasks, -1)
-					if remaining == 0 {
-						select {
-						case <-ctx.Done():
-						default:
-							closeWorkQueue(dirChan)
-						}
-					}
 				}
+
+				subdirs := s.processDirectory(
+					ctx,
+					dirPath,
+					startTime,
+					outChan,
+					&filesScanned,
+					&dirsScanned,
+					&totalBytes,
+					&errorsCount,
+				)
+
+				q.doneAndPush(subdirs, &active)
 			}
-		}(w)
+		}()
 	}
 
 	workerWg.Wait()
@@ -153,40 +148,85 @@ func (s *Scanner) Scan(ctx context.Context, outChan chan<- models.FileMetadata) 
 	return s.stats, ctx.Err()
 }
 
-// processDirectory reads directory entries, sends discovered subdirs to dirChan,
+type dirQueue struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	items  []string
+	closed bool
+}
+
+func (q *dirQueue) pop(ctx context.Context, active *int64) (string, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	for len(q.items) == 0 {
+		if q.closed || ctx.Err() != nil {
+			return "", false
+		}
+		if atomic.LoadInt64(active) == 0 {
+			q.closed = true
+			q.cond.Broadcast()
+			return "", false
+		}
+		q.cond.Wait()
+	}
+
+	last := len(q.items) - 1
+	dir := q.items[last]
+	q.items = q.items[:last]
+	atomic.AddInt64(active, 1)
+	return dir, true
+}
+
+func (q *dirQueue) doneAndPush(subdirs []string, active *int64) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	if len(subdirs) > 0 && !q.closed {
+		q.items = append(q.items, subdirs...)
+	}
+	remaining := atomic.AddInt64(active, -1)
+	if len(q.items) == 0 && remaining == 0 {
+		q.closed = true
+		q.cond.Broadcast()
+		return
+	}
+	if len(subdirs) > 0 {
+		q.cond.Broadcast()
+	}
+}
+
+// processDirectory reads directory entries, returns discovered subdirs,
 // and streams regular file metadata to outChan.
 func (s *Scanner) processDirectory(
 	ctx context.Context,
 	dirPath string,
 	scanStartTime time.Time,
-	dirChan chan string,
 	outChan chan<- models.FileMetadata,
-	activeTasks *int64,
 	filesScanned *int64,
 	dirsScanned *int64,
 	totalBytes *int64,
 	errorsCount *int64,
-) {
+) []string {
 	atomic.AddInt64(dirsScanned, 1)
 
 	f, err := os.Open(dirPath)
 	if err != nil {
 		atomic.AddInt64(errorsCount, 1)
-		return
+		return nil
 	}
 	defer f.Close()
 
 	names, err := f.Readdirnames(-1)
 	if err != nil {
 		atomic.AddInt64(errorsCount, 1)
-		return
+		return nil
 	}
 
+	var subdirs []string
 	for _, name := range names {
-		select {
-		case <-ctx.Done():
-			return
-		default:
+		if ctx.Err() != nil {
+			return nil
 		}
 
 		fullPath := filepath.Join(dirPath, name)
@@ -200,12 +240,7 @@ func (s *Scanner) processDirectory(
 		mode := info.Mode()
 
 		if mode.IsDir() {
-			atomic.AddInt64(activeTasks, 1)
-			select {
-			case dirChan <- fullPath:
-			case <-ctx.Done():
-				return
-			}
+			subdirs = append(subdirs, fullPath)
 			continue
 		}
 
@@ -221,7 +256,7 @@ func (s *Scanner) processDirectory(
 		select {
 		case outChan <- meta:
 		case <-ctx.Done():
-			return
+			return nil
 		}
 	}
 
@@ -234,17 +269,20 @@ func (s *Scanner) processDirectory(
 			ScanStart:    scanStartTime,
 		})
 	}
+
+	return subdirs
 }
 
-// extractLinuxMetadata pulls Inode, Atime, Mtime, and classifies system path categories.
+// extractLinuxMetadata pulls Inode, Dev, Atime, Mtime, and classifies system path categories.
 func extractLinuxMetadata(path string, info os.FileInfo, scanTime time.Time) models.FileMetadata {
 	size := info.Size()
 	mtime := info.ModTime()
 	atime := mtime
-	var inode uint64
+	var inode, dev uint64
 
 	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
 		inode = uint64(stat.Ino)
+		dev = uint64(stat.Dev)
 		atime = time.Unix(stat.Atim.Sec, stat.Atim.Nsec)
 		mtime = time.Unix(stat.Mtim.Sec, stat.Mtim.Nsec)
 	}
@@ -258,68 +296,66 @@ func extractLinuxMetadata(path string, info os.FileInfo, scanTime time.Time) mod
 		Mtime:         mtime,
 		Atime:         atime,
 		Inode:         inode,
+		Dev:           dev,
 		Extension:     ext,
+		ParentPath:    filepath.Dir(filepath.Clean(path)),
 		IsSystem:      isSystem,
 		Category:      category,
 		LastScannedAt: scanTime,
 	}
 }
 
+var protectedOSPrefixes = []string{
+	"/usr/bin/", "/usr/sbin/", "/usr/lib/", "/usr/lib64/", "/usr/libexec/",
+	"/usr/share/", "/usr/include/", "/usr/",
+	"/bin/", "/sbin/", "/lib/", "/lib64/",
+	"/etc/", "/boot/", "/sys/", "/proc/", "/dev/", "/opt/",
+}
+
 // ClassifyPath categorizes files into system protected, system log, temp, crash dumps, or user files.
+// System hierarchy checks are strictly anchored at filesystem root using HasPrefix so user projects
+// like /home/alice/app/lib/ or /home/alice/venv/bin/ are never misclassified as protected OS files.
 func ClassifyPath(path string, ext string) (isSystem bool, category models.FileCategory) {
-	cleanPath := filepath.ToSlash(path)
+	cleanPath := filepath.ToSlash(filepath.Clean(path))
 
 	// 1. Crash Dumps & Application Core Snapshots
-	if strings.Contains(cleanPath, "/var/crash/") ||
-		strings.Contains(cleanPath, "/systemd/coredump/") ||
+	if strings.HasPrefix(cleanPath, "/var/crash/") ||
+		strings.HasPrefix(cleanPath, "/var/lib/systemd/coredump/") ||
 		strings.Contains(cleanPath, "/CrashDumps/") ||
 		ext == ".core" || ext == ".dmp" || ext == ".crash" {
-		return true, models.CategoryCrashDump
+		isSys := strings.HasPrefix(cleanPath, "/var/")
+		return isSys, models.CategoryCrashDump
 	}
 
 	// 2. System and Application Logs
-	if strings.Contains(cleanPath, "/var/log/") ||
-		strings.Contains(cleanPath, "/logs/") ||
+	if strings.HasPrefix(cleanPath, "/var/log/") ||
 		strings.HasSuffix(cleanPath, ".log") ||
 		strings.Contains(cleanPath, ".log.") {
-		isSys := strings.Contains(cleanPath, "/var/") || strings.Contains(cleanPath, "/usr/") || !strings.Contains(cleanPath, "/home/")
+		isSys := strings.HasPrefix(cleanPath, "/var/") || strings.HasPrefix(cleanPath, "/usr/")
 		return isSys, models.CategorySystemLog
 	}
 
 	// 3. System and Package Caches
-	if strings.Contains(cleanPath, "/var/cache/") || strings.Contains(cleanPath, "/var/spool/") {
+	if strings.HasPrefix(cleanPath, "/var/cache/") || strings.HasPrefix(cleanPath, "/var/spool/") {
 		return true, models.CategorySystemCache
 	}
 
-	// 4. Critical Protected OS Files (Never allow deletion of OS core binaries/libraries)
-	if strings.Contains(cleanPath, "/usr/bin/") || strings.Contains(cleanPath, "/usr/sbin/") ||
-		strings.Contains(cleanPath, "/usr/lib/") || strings.Contains(cleanPath, "/usr/lib64/") ||
-		strings.Contains(cleanPath, "/bin/") || strings.Contains(cleanPath, "/sbin/") ||
-		strings.Contains(cleanPath, "/lib/") || strings.Contains(cleanPath, "/lib64/") ||
-		strings.Contains(cleanPath, "/etc/") || strings.Contains(cleanPath, "/boot/") ||
-		strings.Contains(cleanPath, "/sys/") || strings.Contains(cleanPath, "/proc/") ||
-		strings.Contains(cleanPath, "/dev/") {
+	// 4. Temporary files (/tmp, /var/tmp)
+	if strings.HasPrefix(cleanPath, "/tmp/") || strings.HasPrefix(cleanPath, "/var/tmp/") || ext == ".tmp" || ext == ".temp" {
+		isSys := strings.HasPrefix(cleanPath, "/tmp/") || strings.HasPrefix(cleanPath, "/var/tmp/")
+		return isSys, models.CategoryTemp
+	}
+
+	// 5. Critical Protected OS Files (anchored at root!)
+	for _, prefix := range protectedOSPrefixes {
+		if strings.HasPrefix(cleanPath, prefix) {
+			return true, models.CategorySystemProtected
+		}
+	}
+	if strings.HasPrefix(cleanPath, "/var/") {
 		return true, models.CategorySystemProtected
 	}
 
-	// 5. Temporary files (/tmp, /var/tmp)
-	if strings.HasPrefix(cleanPath, "/tmp/") || strings.Contains(cleanPath, "/var/tmp/") || ext == ".tmp" || ext == ".temp" {
-		return true, models.CategoryTemp
-	}
-
-	// 6. Generic system files under /usr, /opt, /var
-	if strings.Contains(cleanPath, "/usr/") || strings.Contains(cleanPath, "/opt/") || strings.Contains(cleanPath, "/var/") {
-		return true, models.CategorySystemProtected
-	}
-
-	// 7. Default User Files
+	// 6. Default User Files
 	return false, models.CategoryUser
-}
-
-// closeWorkQueue safely drains and closes the directory work channel.
-func closeWorkQueue(ch chan string) {
-	defer func() {
-		_ = recover()
-	}()
-	close(ch)
 }

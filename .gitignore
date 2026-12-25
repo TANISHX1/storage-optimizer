@@ -1,6 +1,7 @@
 # Binaries
 bin/
 go-core/bin/
+desktop/bin/
 build/bin/
 *.exe
 *.dll
@@ -8,6 +9,7 @@ build/bin/
 *.dylib
 
 # SQLite runtime artifacts
+data/*.db
 data/*.db-shm
 data/*.db-wal
 

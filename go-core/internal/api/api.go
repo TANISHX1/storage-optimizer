@@ -3,8 +3,10 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,181 +19,240 @@ import (
 	"dentry/go-core/internal/action"
 	"dentry/go-core/internal/db"
 	"dentry/go-core/internal/dedup"
+	"dentry/go-core/internal/ml"
 	"dentry/go-core/internal/models"
 	"dentry/go-core/internal/scanner"
 	"dentry/go-core/internal/stale"
 )
 
-// ============================================================================
-// LOCAL HTTP REST API SERVER (PHASE 5)
-//
-// ARCHITECTURE & INTEGRATION ROLE:
-// 1. Decoupled Interface:
-//    - Exposes standard HTTP/JSON endpoints on 127.0.0.1:8080.
-//    - Serves as the communication bridge for both the Wails GUI frontend and
-//      Sahil's Python forecasting/recommendation layer (Day 7).
-//
-// 2. Single Source of Truth & Zero Lock Contention:
-//    - Python scripts and GUI views do NOT open the SQLite database directly.
-//    - All queries and mutations funnel through Go's managed connection pool.
-//
-// 3. Concurrency & Scan State Machine:
-//    - Background scan execution is guarded by `scanMu`.
-//    - Real-time progress is observable via `GET /api/v1/scan/status`.
-// ============================================================================
+const maxRequestBodyBytes = 1 << 20 // 1 MiB
 
-// Server manages HTTP routing, middleware, and database access.
+// DefaultSocketPath returns the standard per-user Unix domain socket path.
+func DefaultSocketPath() string {
+	if runtimeDir := os.Getenv("XDG_RUNTIME_DIR"); runtimeDir != "" {
+		return filepath.Join(runtimeDir, "dentry.sock")
+	}
+	return filepath.Join(os.TempDir(), fmt.Sprintf("dentry-%d.sock", os.Getuid()))
+}
+
+// Config controls server transport listeners.
+type Config struct {
+	SocketPath string // Unix domain socket path (default: DefaultSocketPath())
+	TCPAddr    string // Optional dev TCP address (e.g. "127.0.0.1:8080"); empty = disabled
+}
+
+// Server manages HTTP routing over Unix domain socket (and optional dev TCP),
+// middleware, database access, and background scan lifecycle.
 type Server struct {
 	db          *db.DB
-	port        int
+	cfg         Config
 	httpServer  *http.Server
 	scanMu      sync.RWMutex
 	currentScan *models.ScanStatus
+	baseCtx     context.Context
+	baseCancel  context.CancelFunc
+	scanWg      sync.WaitGroup
 }
 
-// New creates and configures a new HTTP REST API Server.
-func New(database *db.DB, port int) *Server {
-	if port <= 0 {
-		port = 8080
+// New creates a new API server using Config (HTTP-over-UDS by default).
+func New(database *db.DB, cfg Config) *Server {
+	if cfg.SocketPath == "" && cfg.TCPAddr == "" {
+		cfg.SocketPath = DefaultSocketPath()
 	}
 
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	s := &Server{
-		db:   database,
-		port: port,
-		currentScan: &models.ScanStatus{
-			Status: "idle",
-		},
+		db:          database,
+		cfg:         cfg,
+		currentScan: &models.ScanStatus{Status: "idle"},
+		baseCtx:     baseCtx,
+		baseCancel:  baseCancel,
 	}
 
 	mux := http.NewServeMux()
 	s.registerRoutes(mux)
 
-	// Wrap mux with CORS, logging, and recovery middleware chain
-	handler := s.corsMiddleware(s.loggingMiddleware(s.recoveryMiddleware(mux)))
-
+	handler := s.loggingMiddleware(s.recoveryMiddleware(mux))
 	s.httpServer = &http.Server{
-		Addr:         fmt.Sprintf("127.0.0.1:%d", port),
-		Handler:      handler,
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 60 * time.Second,
-		IdleTimeout:  120 * time.Second,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
-
 	return s
 }
 
-// Start runs the HTTP server and blocks until ctx is canceled.
-func (s *Server) Start(ctx context.Context) error {
-	errChan := make(chan error, 1)
+// Handler returns the configured HTTP handler (useful for httptest).
+func (s *Server) Handler() http.Handler {
+	return s.httpServer.Handler
+}
 
-	go func() {
-		log.Printf("[API] Server listening on http://%s\n", s.httpServer.Addr)
-		if err := s.httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			errChan <- err
+// Start listens on the configured Unix domain socket (0600 perms) and optional TCP address,
+// blocking until ctx is canceled.
+func (s *Server) Start(ctx context.Context) error {
+	errChan := make(chan error, 2)
+	var listeners []net.Listener
+
+	if s.cfg.SocketPath != "" {
+		ln, err := listenUnixSocket(s.cfg.SocketPath)
+		if err != nil {
+			return err
 		}
-	}()
+		listeners = append(listeners, ln)
+		defer func() {
+			_ = os.Remove(s.cfg.SocketPath)
+		}()
+		log.Printf("[API] Listening on Unix socket: %s (mode 0600)\n", s.cfg.SocketPath)
+	}
+
+	if s.cfg.TCPAddr != "" {
+		ln, err := net.Listen("tcp", s.cfg.TCPAddr)
+		if err != nil {
+			for _, l := range listeners {
+				_ = l.Close()
+			}
+			return fmt.Errorf("failed to listen on TCP %q: %w", s.cfg.TCPAddr, err)
+		}
+		listeners = append(listeners, ln)
+		log.Printf("[API] Dev TCP listener active on http://%s (opt-in)\n", s.cfg.TCPAddr)
+	}
+
+	for _, ln := range listeners {
+		go func(l net.Listener) {
+			if err := s.httpServer.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errChan <- err
+			}
+		}(ln)
+	}
 
 	select {
 	case <-ctx.Done():
-		log.Println("[API] Shutting down HTTP server gracefully...")
+		log.Println("[API] Shutting down server gracefully...")
+		s.baseCancel()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		return s.httpServer.Shutdown(shutdownCtx)
-
+		err := s.httpServer.Shutdown(shutdownCtx)
+		s.scanWg.Wait()
+		return err
 	case err := <-errChan:
+		s.baseCancel()
+		s.scanWg.Wait()
 		return fmt.Errorf("HTTP server error: %w", err)
 	}
 }
 
-// registerRoutes wires up all REST API endpoints under /api/v1 and serves GUI on /.
+func listenUnixSocket(sockPath string) (net.Listener, error) {
+	dir := filepath.Dir(sockPath)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, fmt.Errorf("failed to create socket dir %q: %w", dir, err)
+	}
+
+	// Refuse to clobber a socket that already has an active listener.
+	if _, err := os.Stat(sockPath); err == nil {
+		conn, dialErr := net.DialTimeout("unix", sockPath, 200*time.Millisecond)
+		if dialErr == nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("another dentry daemon is already listening on %s", sockPath)
+		}
+		if err := os.Remove(sockPath); err != nil {
+			return nil, fmt.Errorf("failed to remove stale socket %q: %w", sockPath, err)
+		}
+	}
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to listen on unix socket %q: %w", sockPath, err)
+	}
+	if err := os.Chmod(sockPath, 0600); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+		return nil, fmt.Errorf("failed to chmod socket %q: %w", sockPath, err)
+	}
+	return ln, nil
+}
+
 func (s *Server) registerRoutes(mux *http.ServeMux) {
-	// Health & System Summary
 	mux.HandleFunc("/api/v1/health", s.handleHealth)
 	mux.HandleFunc("/api/v1/stats", s.handleStats)
+	mux.HandleFunc("/api/v1/roots", s.handleRoots)
 
-	// Filesystem Scanning
 	mux.HandleFunc("/api/v1/scan", s.handleScan)
 	mux.HandleFunc("/api/v1/scan/status", s.handleScanStatus)
 
-	// Duplicate Detection & Wasted Space
 	mux.HandleFunc("/api/v1/files/duplicates/breakdown", s.handleDuplicatesBreakdown)
+	mux.HandleFunc("/api/v1/files/duplicates/rehash", s.handleDuplicatesRehash)
 	mux.HandleFunc("/api/v1/files/duplicates", s.handleDuplicates)
 
-	// Staleness & Inactive Storage
 	mux.HandleFunc("/api/v1/files/stale/breakdown", s.handleStaleBreakdown)
 	mux.HandleFunc("/api/v1/files/stale", s.handleStale)
 
-	// Directory Hierarchy Lazy Browsing (Fix 6)
 	mux.HandleFunc("/api/v1/files/browse", s.handleBrowse)
-
-	// Historical Snapshots (Time-Series for Sahil's Python Layer)
 	mux.HandleFunc("/api/v1/snapshots", s.handleSnapshots)
 
-	// Actions & Audit History (Phase 6 Integration)
+	// Native Go ML endpoints (replacing python-layer/)
+	mux.HandleFunc("/api/v1/forecast", s.handleForecast)
+	mux.HandleFunc("/api/v1/analysis", s.handleAnalysis)
+
 	mux.HandleFunc("/api/v1/actions/history", s.handleActionHistory)
 	mux.HandleFunc("/api/v1/actions/restore", s.handleActionRestore)
 	mux.HandleFunc("/api/v1/actions", s.handleActions)
-
-	// GUI Frontend Static File Serving
-	guiCandidates := []string{
-		"gui/frontend/dist",
-		"../gui/frontend/dist",
-		"gui/frontend",
-		"../gui/frontend",
-	}
-
-	for _, dir := range guiCandidates {
-		if abs, err := filepath.Abs(dir); err == nil {
-			if info, err := os.Stat(abs); err == nil && info.IsDir() {
-				log.Printf("[API] Serving GUI Dashboard from %s at http://127.0.0.1:%d/\n", abs, s.port)
-				mux.Handle("/", http.FileServer(http.Dir(abs)))
-				break
-			}
-		}
-	}
 }
 
+func (s *Server) decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("Invalid JSON request body: %v", err))
+		return false
+	}
+	return true
+}
 
-// ============================================================================
-// HANDLER IMPLEMENTATIONS
-// ============================================================================
-
-// handleHealth returns a basic health check and timestamp.
-// GET /api/v1/health
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		s.writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
-
-	s.writeJSON(w, http.StatusOK, map[string]interface{}{
+	s.writeJSON(w, http.StatusOK, map[string]any{
 		"status":    "healthy",
-		"service":   "storage-optimizer-core",
-		"version":   "1.0.0",
+		"service":   "dentry-core",
+		"version":   "2.0.0",
+		"transport": "unix",
 		"timestamp": time.Now().UTC(),
 	})
 }
 
-// handleStats returns high-level storage overview and category breakdowns.
-// GET /api/v1/stats
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		s.writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
-
 	stats, err := s.db.GetStorageStats(r.Context())
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to query storage stats: %v", err))
 		return
 	}
-
 	s.writeJSON(w, http.StatusOK, stats)
 }
 
-// handleScan triggers a background or synchronous filesystem scan.
-// POST /api/v1/scan
-// Payload: {"path": "/target/dir", "workers": 8, "full": false, "no_prune": false}
+func (s *Server) handleRoots(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		s.writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	roots, err := s.db.GetScannedRoots(r.Context())
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to query roots: %v", err))
+		return
+	}
+	if roots == nil {
+		roots = []string{}
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"roots": roots})
+}
+
 func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		s.writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
@@ -199,11 +260,9 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req models.ScanRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("Invalid JSON request body: %v", err))
+	if !s.decodeJSON(w, r, &req) {
 		return
 	}
-
 	if req.Path == "" {
 		s.writeError(w, http.StatusBadRequest, "Missing required field: 'path'")
 		return
@@ -215,28 +274,15 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 			targetPath = filepath.Join(homeDir, strings.TrimPrefix(targetPath, "~"))
 		}
 	}
-
-	absPath := targetPath
-	if !filepath.IsAbs(targetPath) {
-		cwd, _ := os.Getwd()
-		candidates := []string{
-			filepath.Join(cwd, targetPath),
-			filepath.Join(cwd, "..", targetPath),
-			filepath.Join(cwd, "..", "..", targetPath),
-		}
-		found := false
-		for _, c := range candidates {
-			if info, err := os.Stat(c); err == nil && info.IsDir() {
-				absPath = c
-				found = true
-				break
-			}
-		}
-		if !found {
-			if cleanAbs, err := filepath.Abs(targetPath); err == nil {
-				absPath = cleanAbs
-			}
-		}
+	absPath, err := filepath.Abs(targetPath)
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("Invalid path %q: %v", req.Path, err))
+		return
+	}
+	info, err := os.Stat(absPath)
+	if err != nil || !info.IsDir() {
+		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("Path %q does not exist or is not a directory", absPath))
+		return
 	}
 
 	if req.Workers <= 0 {
@@ -245,11 +291,11 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 
 	s.scanMu.Lock()
 	if s.currentScan != nil && s.currentScan.Status == "scanning" {
+		active := s.currentScan.TargetPath
 		s.scanMu.Unlock()
-		s.writeError(w, http.StatusConflict, fmt.Sprintf("A scan is already in progress for %q", s.currentScan.TargetPath))
+		s.writeError(w, http.StatusConflict, fmt.Sprintf("A scan is already in progress for %q", active))
 		return
 	}
-
 	startTime := time.Now()
 	s.currentScan = &models.ScanStatus{
 		Status:     "scanning",
@@ -258,24 +304,31 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 	}
 	s.scanMu.Unlock()
 
-	// Execute scan asynchronously in background goroutine
-	go s.executeBackgroundScan(absPath, req.Workers, req.NoPrune)
+	s.scanWg.Add(1)
+	go s.executeBackgroundScan(absPath, req.Workers, req.NoPrune, req.Full)
 
-	s.writeJSON(w, http.StatusAccepted, map[string]interface{}{
+	s.writeJSON(w, http.StatusAccepted, map[string]any{
 		"status":      "scanning",
 		"target_path": absPath,
 		"started_at":  startTime,
 		"workers":     req.Workers,
-		"message":     "Scan started in background. Poll /api/v1/scan/status for progress.",
 	})
 }
 
-// executeBackgroundScan coordinates the worker pool and database batch writer.
-func (s *Server) executeBackgroundScan(targetPath string, workers int, noPrune bool) {
-	ctx := context.Background()
+func (s *Server) executeBackgroundScan(targetPath string, workers int, noPrune bool, forceRehash bool) {
+	defer s.scanWg.Done()
+	ctx := s.baseCtx
 
 	metaChan := make(chan models.FileMetadata, 4096)
 	errChan := make(chan error, 16)
+
+	errDone := make(chan struct{})
+	go func() {
+		defer close(errDone)
+		for err := range errChan {
+			log.Printf("[API Scan] DB batch write error: %v\n", err)
+		}
+	}()
 
 	writerDone := make(chan struct{})
 	go func() {
@@ -291,6 +344,7 @@ func (s *Server) executeBackgroundScan(targetPath string, workers int, noPrune b
 			s.scanMu.Lock()
 			if s.currentScan != nil && s.currentScan.Status == "scanning" {
 				s.currentScan.FilesScanned = p.FilesScanned
+				s.currentScan.DirsScanned = p.DirsScanned
 				s.currentScan.TotalBytes = p.TotalBytes
 			}
 			s.scanMu.Unlock()
@@ -300,348 +354,340 @@ func (s *Server) executeBackgroundScan(targetPath string, workers int, noPrune b
 	stats, scanErr := scn.Scan(ctx, metaChan)
 	close(metaChan)
 	<-writerDone
+	close(errChan)
+	<-errDone
 
 	var prunedCount int64
-	if !noPrune {
-		pCount, pruneErr := s.db.PruneDeletedFiles(ctx, targetPath, stats.ScanStart)
-		if pruneErr != nil {
-			log.Printf("[API Scan] Pruning error: %v\n", pruneErr)
+	if !noPrune && scanErr == nil {
+		if pCount, err := s.db.PruneDeletedFiles(ctx, targetPath, stats.ScanStart); err != nil {
+			log.Printf("[API Scan] Pruning error: %v\n", err)
 		} else {
 			prunedCount = pCount
 		}
 	}
 
-	snapshotID, snapErr := s.db.RecordSnapshot(ctx, targetPath, stats.FilesScanned, stats.TotalBytes)
-	if snapErr != nil {
-		log.Printf("[API Scan] Snapshot recording error: %v\n", snapErr)
-	}
+	var snapshotID int64
+	if scanErr == nil {
+		if id, err := s.db.RecordSnapshot(ctx, targetPath, stats.FilesScanned, stats.TotalBytes); err != nil {
+			log.Printf("[API Scan] Snapshot recording error: %v\n", err)
+		} else {
+			snapshotID = id
+		}
 
-	// Fix 1: Precompute staleness scores and duplicate clusters during the scan phase
-	staleEngine := stale.New(s.db, stale.Config{NumWorkers: workers})
-	if scoredCount, err := staleEngine.ComputeAndPersistScores(ctx); err != nil {
-		log.Printf("[API Scan] Staleness score calculation error: %v\n", err)
-	} else {
-		log.Printf("[API Scan] Precomputed staleness scores for %d files\n", scoredCount)
-	}
+		staleEngine := stale.New(s.db, stale.Config{NumWorkers: workers})
+		if _, err := staleEngine.ComputeAndPersistScores(ctx); err != nil {
+			log.Printf("[API Scan] Staleness score error: %v\n", err)
+		}
 
-	dedupEngine := dedup.New(s.db, dedup.Config{NumWorkers: workers})
-	if dedupReport, err := dedupEngine.Execute(ctx); err != nil {
-		log.Printf("[API Scan] Duplicate clustering error: %v\n", err)
-	} else {
-		log.Printf("[API Scan] Deduplication identified %d clusters (%d files, %d wasted bytes)\n",
-			dedupReport.TotalGroups, dedupReport.TotalDuplicateFiles, dedupReport.TotalWastedBytes)
+		dedupEngine := dedup.New(s.db, dedup.Config{NumWorkers: workers, ForceRehash: forceRehash})
+		if _, err := dedupEngine.Execute(ctx); err != nil {
+			log.Printf("[API Scan] Dedup clustering error: %v\n", err)
+		}
 	}
 
 	completedAt := time.Now()
 	s.scanMu.Lock()
 	defer s.scanMu.Unlock()
-
 	if scanErr != nil {
 		s.currentScan.Status = "failed"
 		s.currentScan.Error = scanErr.Error()
-	} else {
-		s.currentScan.Status = "completed"
-		s.currentScan.FilesScanned = stats.FilesScanned
-		s.currentScan.DirsScanned = stats.DirsScanned
-		s.currentScan.TotalBytes = stats.TotalBytes
-		s.currentScan.PrunedRows = prunedCount
-		s.currentScan.SnapshotID = snapshotID
 		s.currentScan.CompletedAt = &completedAt
+		return
 	}
+	s.currentScan.Status = "completed"
+	s.currentScan.FilesScanned = stats.FilesScanned
+	s.currentScan.DirsScanned = stats.DirsScanned
+	s.currentScan.TotalBytes = stats.TotalBytes
+	s.currentScan.PrunedRows = prunedCount
+	s.currentScan.SnapshotID = snapshotID
+	s.currentScan.CompletedAt = &completedAt
 }
 
-// handleScanStatus returns the current or most recent scan progress.
-// GET /api/v1/scan/status
 func (s *Server) handleScanStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		s.writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
-
 	s.scanMu.RLock()
 	statusCopy := *s.currentScan
 	s.scanMu.RUnlock()
-
 	s.writeJSON(w, http.StatusOK, statusCopy)
 }
 
-// handleDuplicates retrieves duplicate clusters with pagination (Pure Read by default).
-// GET /api/v1/files/duplicates?page=1&limit=50&full=false
 func (s *Server) handleDuplicates(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		s.writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
+	page := queryInt(r, "page", 1, 1)
+	limit := queryInt(r, "limit", 50, 1)
 
-	page := 1
-	if pStr := r.URL.Query().Get("page"); pStr != "" {
-		if pVal, err := strconv.Atoi(pStr); err == nil && pVal > 0 {
-			page = pVal
-		}
-	}
-
-	limit := 50
-	if lStr := r.URL.Query().Get("limit"); lStr != "" {
-		if lVal, err := strconv.Atoi(lStr); err == nil && lVal > 0 {
-			limit = lVal
-		}
-	}
-
-	fullRehash := r.URL.Query().Get("full") == "true"
-	workersStr := r.URL.Query().Get("workers")
-	workers := runtime.NumCPU()
-	if workersStr != "" {
-		if wVal, err := strconv.Atoi(workersStr); err == nil && wVal > 0 {
-			workers = wVal
-		}
-	}
-
-	engine := dedup.New(s.db, dedup.Config{
-		NumWorkers:  workers,
-		ForceRehash: fullRehash,
-	})
-
-	var report *models.DedupReport
-	var err error
-
-	if fullRehash {
-		report, err = engine.Execute(r.Context())
-	} else {
-		report, err = engine.GetDuplicatesReportPaginated(r.Context(), page, limit)
-	}
-
+	engine := dedup.New(s.db, dedup.Config{NumWorkers: runtime.NumCPU()})
+	report, err := engine.GetDuplicatesReportPaginated(r.Context(), page, limit)
 	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, fmt.Sprintf("Duplicate detection failed: %v", err))
+		s.writeError(w, http.StatusInternalServerError, fmt.Sprintf("Duplicate query failed: %v", err))
 		return
 	}
-
 	s.writeJSON(w, http.StatusOK, report)
 }
 
-// handleStale retrieves precomputed inactive files with pagination (Pure Read).
-// GET /api/v1/files/stale?days=30&min_score=0.05&page=1&limit=50
-func (s *Server) handleStale(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
+func (s *Server) handleDuplicatesRehash(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
 		s.writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
-
-	days := 30
-	if dStr := r.URL.Query().Get("days"); dStr != "" {
-		if dVal, err := strconv.Atoi(dStr); err == nil && dVal >= 0 {
-			days = dVal
-		}
-	}
-
-	minScore := 0.05
-	if sStr := r.URL.Query().Get("min_score"); sStr != "" {
-		if sVal, err := strconv.ParseFloat(sStr, 64); err == nil && sVal >= 0.0 {
-			minScore = sVal
-		}
-	}
-
-	page := 1
-	if pStr := r.URL.Query().Get("page"); pStr != "" {
-		if pVal, err := strconv.Atoi(pStr); err == nil && pVal > 0 {
-			page = pVal
-		}
-	}
-
-	limit := 50
-	if lStr := r.URL.Query().Get("limit"); lStr != "" {
-		if lVal, err := strconv.Atoi(lStr); err == nil && lVal > 0 {
-			limit = lVal
-		}
-	}
-
-	engine := stale.New(s.db, stale.Config{
-		NumWorkers: runtime.NumCPU(),
-	})
-
-	report, err := engine.FindStaleFilesPaginated(r.Context(), days, minScore, page, limit)
+	workers := queryInt(r, "workers", runtime.NumCPU(), 1)
+	engine := dedup.New(s.db, dedup.Config{NumWorkers: workers, ForceRehash: true})
+	report, err := engine.Execute(r.Context())
 	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, fmt.Sprintf("Staleness calculation failed: %v", err))
+		s.writeError(w, http.StatusInternalServerError, fmt.Sprintf("Duplicate rehash failed: %v", err))
 		return
 	}
-
 	s.writeJSON(w, http.StatusOK, report)
 }
 
-// handleDuplicatesBreakdown returns extension & directory duplication analytics.
-// GET /api/v1/files/duplicates/breakdown
 func (s *Server) handleDuplicatesBreakdown(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		s.writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
-
 	resp, err := s.db.GetDuplicateBreakdown(r.Context())
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to get duplicates breakdown: %v", err))
 		return
 	}
-
 	s.writeJSON(w, http.StatusOK, resp)
 }
 
-// handleStaleBreakdown returns extension staleness analytics.
-// GET /api/v1/files/stale/breakdown
+func (s *Server) handleStale(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		s.writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	days := queryInt(r, "days", 30, 0)
+	minScore := 0.05
+	if sStr := r.URL.Query().Get("min_score"); sStr != "" {
+		if v, err := strconv.ParseFloat(sStr, 64); err == nil && v >= 0 {
+			minScore = v
+		}
+	}
+	page := queryInt(r, "page", 1, 1)
+	limit := queryInt(r, "limit", 50, 1)
+
+	engine := stale.New(s.db, stale.Config{NumWorkers: runtime.NumCPU()})
+	report, err := engine.FindStaleFilesPaginated(r.Context(), days, minScore, page, limit)
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, fmt.Sprintf("Staleness query failed: %v", err))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, report)
+}
+
 func (s *Server) handleStaleBreakdown(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		s.writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
-
 	resp, err := s.db.GetStaleBreakdown(r.Context())
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to get stale breakdown: %v", err))
 		return
 	}
-
 	s.writeJSON(w, http.StatusOK, resp)
 }
 
-
-// handleBrowse returns direct files and child directories for lazy directory traversal (Fix 6).
-// GET /api/v1/files/browse?path=/target/dir
 func (s *Server) handleBrowse(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		s.writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
-
 	dirPath := r.URL.Query().Get("path")
 	if dirPath == "" {
-		dirPath = "/"
+		s.writeError(w, http.StatusBadRequest, "Missing required query parameter: 'path'")
+		return
+	}
+	cleanDir := filepath.Clean(dirPath)
+
+	roots, err := s.db.GetScannedRoots(r.Context())
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to validate browse path: %v", err))
+		return
+	}
+	allowed := false
+	for _, root := range roots {
+		cleanRoot := filepath.Clean(root)
+		if cleanDir == cleanRoot || strings.HasPrefix(cleanDir, cleanRoot+"/") {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		s.writeError(w, http.StatusForbidden, "Requested path is outside indexed scan roots")
+		return
 	}
 
-	resp, err := s.db.BrowseDirectory(r.Context(), dirPath)
+	resp, err := s.db.BrowseDirectory(r.Context(), cleanDir)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to browse directory: %v", err))
 		return
 	}
-
 	s.writeJSON(w, http.StatusOK, resp)
 }
 
-// handleSnapshots returns historical scan snapshots for time-series analytics (Sahil's Python Layer).
-// GET /api/v1/snapshots?limit=50&root=/optional/path
 func (s *Server) handleSnapshots(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		s.writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
-
-	limit := 50
-	if lStr := r.URL.Query().Get("limit"); lStr != "" {
-		if lVal, err := strconv.Atoi(lStr); err == nil && lVal > 0 {
-			limit = lVal
-		}
-	}
-
+	limit := queryInt(r, "limit", 50, 1)
 	rootFilter := r.URL.Query().Get("root")
 
-	var snapshots []models.ScanSnapshot
-	var err error
-
+	var (
+		snapshots []models.ScanSnapshot
+		err       error
+	)
 	if rootFilter != "" {
 		snapshots, err = s.db.GetSnapshotsByRoot(r.Context(), rootFilter, limit)
 	} else {
 		snapshots, err = s.db.GetSnapshots(r.Context(), limit)
 	}
-
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to query snapshots: %v", err))
 		return
 	}
-
-	s.writeJSON(w, http.StatusOK, map[string]interface{}{
+	if snapshots == nil {
+		snapshots = []models.ScanSnapshot{}
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
 		"total_count": len(snapshots),
 		"snapshots":   snapshots,
 	})
 }
 
-// handleActionHistory returns the persistent audit log of cleanup actions.
-// GET /api/v1/actions/history?limit=50
+func (s *Server) handleForecast(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		s.writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	root := r.URL.Query().Get("root")
+	days := queryInt(r, "days", ml.DefaultForecastDays, 1)
+
+	var (
+		snaps []models.ScanSnapshot
+		err   error
+	)
+	if root != "" {
+		snaps, err = s.db.GetSnapshotsByRoot(r.Context(), root, 1000)
+	} else {
+		snaps, err = s.db.GetSnapshots(r.Context(), 1000)
+		if len(snaps) > 0 {
+			root = snaps[len(snaps)-1].RootPath
+		}
+	}
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to load snapshots: %v", err))
+		return
+	}
+	res := ml.RunForecast(snaps, root, days, 3)
+	s.writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAnalysis(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		s.writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	root := r.URL.Query().Get("root")
+	days := queryInt(r, "days", ml.CapacityForecastDays, 1)
+	staleDays := queryInt(r, "stale_days", 30, 1)
+
+	stats, err := s.db.GetStorageStats(r.Context())
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to query stats: %v", err))
+		return
+	}
+
+	var snaps []models.ScanSnapshot
+	if root != "" {
+		snaps, err = s.db.GetSnapshotsByRoot(r.Context(), root, 1000)
+	} else {
+		snaps, err = s.db.GetSnapshots(r.Context(), 1000)
+	}
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to load snapshots: %v", err))
+		return
+	}
+
+	report := ml.Analyze(stats, snaps, root, days, staleDays)
+	s.writeJSON(w, http.StatusOK, report)
+}
+
 func (s *Server) handleActionHistory(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		s.writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
-
-	limit := 50
-	if lStr := r.URL.Query().Get("limit"); lStr != "" {
-		if lVal, err := strconv.Atoi(lStr); err == nil && lVal > 0 {
-			limit = lVal
-		}
-	}
-
+	limit := queryInt(r, "limit", 50, 1)
 	logs, err := s.db.GetActionLogs(r.Context(), limit)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to query action logs: %v", err))
 		return
 	}
-
-	s.writeJSON(w, http.StatusOK, map[string]interface{}{
+	if logs == nil {
+		logs = []models.ActionLog{}
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
 		"total_count": len(logs),
 		"actions":     logs,
 	})
 }
 
-// handleActions executes user-confirmed cleanup actions (trash or permanent delete).
-// POST /api/v1/actions
-// Payload: {"ids": [1, 2], "mode": "trash"}
 func (s *Server) handleActions(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		s.writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
-
 	var req models.ActionRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("Invalid JSON payload: %v", err))
+	if !s.decodeJSON(w, r, &req) {
 		return
 	}
-
 	if len(req.IDs) == 0 {
 		s.writeError(w, http.StatusBadRequest, "No file IDs provided for action execution")
 		return
 	}
-
 	engine := action.New(s.db)
 	resp, err := engine.Execute(r.Context(), req)
 	if err != nil {
+		if resp == nil {
+			s.writeError(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
 		s.writeJSON(w, http.StatusUnprocessableEntity, resp)
 		return
 	}
-
 	s.writeJSON(w, http.StatusOK, resp)
 }
 
-// handleActionRestore restores a previously trashed file back to original location.
-// POST /api/v1/actions/restore
-// Payload: {"action_id": 10} or Query: ?id=10
 func (s *Server) handleActionRestore(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		s.writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
-
 	var actionID int64
 	if qID := r.URL.Query().Get("id"); qID != "" {
 		if val, err := strconv.ParseInt(qID, 10, 64); err == nil {
 			actionID = val
 		}
 	}
-
 	if actionID == 0 && r.Body != nil {
 		var req struct {
 			ActionID int64 `json:"action_id"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		if !s.decodeJSON(w, r, &req) {
+			return
+		}
 		actionID = req.ActionID
 	}
-
 	if actionID <= 0 {
 		s.writeError(w, http.StatusBadRequest, "Missing or invalid 'action_id'")
 		return
@@ -653,44 +699,45 @@ func (s *Server) handleActionRestore(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusUnprocessableEntity, fmt.Sprintf("Restore failed: %v", err))
 		return
 	}
-
-	s.writeJSON(w, http.StatusOK, map[string]interface{}{
-		"success":  true,
-		"message":  fmt.Sprintf("Successfully restored %s", restoredLog.FilePath),
-		"restored": restoredLog,
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"success":       true,
+		"message":       fmt.Sprintf("Successfully restored %s", restoredLog.FilePath),
+		"restored_path": restoredLog.FilePath,
+		"restored":      restoredLog,
 	})
 }
 
-// ============================================================================
-// HTTP MIDDLEWARE PIPELINE
-// ============================================================================
-
-// corsMiddleware sets headers allowing the Wails desktop frontend and development clients to communicate.
-func (s *Server) corsMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With")
-
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
+func queryInt(r *http.Request, name string, fallback int, min int) int {
+	s := r.URL.Query().Get(name)
+	if s == "" {
+		return fallback
+	}
+	v, err := strconv.Atoi(s)
+	if err != nil || v < min {
+		return fallback
+	}
+	return v
 }
 
-// loggingMiddleware records incoming HTTP requests, response timing, and paths.
+type statusRecorder struct {
+	http.ResponseWriter
+	code int
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.code = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
 func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		next.ServeHTTP(w, r)
-		duration := time.Since(start)
-		log.Printf("[HTTP] %s %s (%s)\n", r.Method, r.URL.Path, duration.Round(time.Millisecond))
+		sr := &statusRecorder{ResponseWriter: w, code: http.StatusOK}
+		next.ServeHTTP(sr, r)
+		log.Printf("[HTTP] %d %s %s (%s)\n", sr.code, r.Method, r.URL.Path, time.Since(start).Round(time.Millisecond))
 	})
 }
 
-// recoveryMiddleware catches any unforeseen handler panics and returns 500 JSON.
 func (s *Server) recoveryMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
@@ -703,8 +750,7 @@ func (s *Server) recoveryMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// writeJSON serializes data as JSON and sets Content-Type application/json.
-func (s *Server) writeJSON(w http.ResponseWriter, statusCode int, data interface{}) {
+func (s *Server) writeJSON(w http.ResponseWriter, statusCode int, data any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(statusCode)
 	if err := json.NewEncoder(w).Encode(data); err != nil {
@@ -712,9 +758,8 @@ func (s *Server) writeJSON(w http.ResponseWriter, statusCode int, data interface
 	}
 }
 
-// writeError outputs a standardized JSON error message.
 func (s *Server) writeError(w http.ResponseWriter, statusCode int, message string) {
-	s.writeJSON(w, statusCode, map[string]interface{}{
+	s.writeJSON(w, statusCode, map[string]any{
 		"error":       message,
 		"status_code": statusCode,
 		"timestamp":   time.Now().UTC(),

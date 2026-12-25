@@ -312,8 +312,8 @@ func (e *Engine) filterCandidatesWithPartialHash(ctx context.Context, files []mo
 		return files, nil
 	}
 
-	jobsChan := make(chan models.FileMetadata, len(files))
-	resultsChan := make(chan partialHashResult, len(files))
+	jobsChan := make(chan models.FileMetadata, 1024)
+	resultsChan := make(chan partialHashResult, 1024)
 
 	var wg sync.WaitGroup
 	numWorkers := e.config.NumWorkers
@@ -341,13 +341,23 @@ func (e *Engine) filterCandidatesWithPartialHash(ctx context.Context, files []mo
 		}()
 	}
 
-	for _, f := range files {
-		jobsChan <- f
-	}
-	close(jobsChan)
+	// Feed jobs asynchronously so bounded channels never deadlock with the collector.
+	go func() {
+		defer close(jobsChan)
+		for _, f := range files {
+			select {
+			case jobsChan <- f:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
 
-	wg.Wait()
-	close(resultsChan)
+	// Close resultsChan once all workers complete.
+	go func() {
+		wg.Wait()
+		close(resultsChan)
+	}()
 
 	type bucketKey struct {
 		size  int64
