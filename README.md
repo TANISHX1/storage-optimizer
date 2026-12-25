@@ -138,6 +138,8 @@ curl --unix-socket "${XDG_RUNTIME_DIR:-/tmp}/dentry.sock" http://dentry/api/v1/h
 - **Rescan existing databases**: If you have an older `data/optimizer.db` indexed before the `ClassifyPath` fix, rescan your directories so old false-positive `system_protected` rows are refreshed.
 - **XDG Trash safety (`internal/action`)**: Verifies `inode`, `dev`, and `size` via `lstat` before mutation, escapes `.trashinfo` paths per segment per the FreeDesktop specification, logs permanent deletes only after `os.Remove` succeeds, and marks restored entries `status='restored'` instead of deleting audit history.
 - **Pure-Go ML (`internal/ml`)**: Replaces the previous Python service (`python-layer/` removed). Evaluates Linear Regression, Degree-2 Polynomial Regression, and Holt's Damped Trend on a holdout split per root (never mixes unrelated directories) and computes disk utilization from real `syscall.Statfs`.
+- **Database v2 & Summary Cache (`internal/db`)**: Uses `PRAGMA user_version = 2`, normalized `dirs(id, path)` + `files.dir_id`, a materialized `duplicate_groups` summary table, and a generation-versioned in-memory cache (`cache.go`) with debounced background warming. See [`docs/09-performance-baseline-audit.md`](docs/09-performance-baseline-audit.md) for measured benchmarks.
+- **Native Desktop UI (`desktop/`)**: Fyne v2 app using a dark native-Linux theme (`theme.go`), left sidebar navigation, segmented disk bar, responsive forecast chart (`widgets.go`), and auto-launched UDS daemon.
 
 ---
 

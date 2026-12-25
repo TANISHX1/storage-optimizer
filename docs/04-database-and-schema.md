@@ -1,8 +1,7 @@
-# 04 — Database & Schema Specification
+# 04 — Database & Schema Specification (v2)
 
-This document describes the SQLite engine configuration and canonical schema defined in [`shared/schema.sql`](file:///home/blazex/Documents/git/storage-optimizer/shared/schema.sql).
-
-`db.Open(dbPath, schemaPath)` initializes the base tables, applies idempotent column migrations for older databases (failing loudly on real SQLite errors), and executes `schema.sql` directly so there is one source of truth.
+Canonical schema: [`shared/schema.sql`](file:///home/blazex/Documents/git/storage-optimizer/shared/schema.sql).  
+Version tracking: `PRAGMA user_version = 2` (managed by `runMigrations()` in [`db.go`](file:///home/blazex/Documents/git/storage-optimizer/go-core/internal/db/db.go)).
 
 ---
 
@@ -12,18 +11,26 @@ This document describes the SQLite engine configuration and canonical schema def
 PRAGMA journal_mode = WAL;         -- Concurrent readers while writing
 PRAGMA busy_timeout = 5000;        -- Wait up to 5s on lock contention
 PRAGMA synchronous = NORMAL;       -- WAL-safe performance tuning
-PRAGMA cache_size = -64000;        -- 64 MiB page cache in RAM
+PRAGMA cache_size = -64000;        -- 64 MiB page cache per connection
 PRAGMA foreign_keys = ON;          -- Referential integrity
 PRAGMA temp_store = MEMORY;        -- RAM-backed temp tables & sorting
 ```
 
-Connection pool: `MaxOpenConns = 10`, `MaxIdleConns = 5`, `ConnMaxLifetime = 1h`. Access is coordinated by an internal `sync.RWMutex` (`d.mu`); locked helpers prevent recursive `RLock()` deadlocks.
+Connection pool: `MaxOpenConns = 10`, `MaxIdleConns = 5`, `ConnMaxLifetime = 1h`. Access is coordinated by `sync.RWMutex` (`d.mu`); locked helpers prevent recursive `RLock()` deadlocks.
 
 ---
 
 ## 2. Table Specifications
 
-### 2.1 `files`
+### 2.1 `dirs` (Normalized Parent Directories)
+Replaces repeated `parent_path` text strings on `files` (`179,547` rows shared only `20,860` unique directories in the baseline dataset).
+
+| Column | Type | Constraints | Description |
+| :--- | :--- | :--- | :--- |
+| `id` | `INTEGER` | `PRIMARY KEY AUTOINCREMENT` | Compact integer directory ID |
+| `path` | `TEXT` | `NOT NULL UNIQUE` | Canonical directory path |
+
+### 2.2 `files`
 
 | Column | Type | Constraints | Description |
 | :--- | :--- | :--- | :--- |
@@ -36,16 +43,25 @@ Connection pool: `MaxOpenConns = 10`, `MaxIdleConns = 5`, `ConnMaxLifetime = 1h`
 | `dev` | `INTEGER` | `DEFAULT 0` | POSIX device ID (disambiguates inodes across mounts) |
 | `extension` | `TEXT` | `NULLABLE` | Lowercase file extension (e.g. `.log`, `.mp4`) |
 | `content_hash` | `TEXT` | `NULLABLE` | SHA-256 hex digest (Pass 2) |
-| `duplicate_group_id` | `TEXT` | `NULLABLE` | Precomputed duplicate cluster ID |
-| `parent_path` | `TEXT` | `NULLABLE` | Immediate parent dir for fast tree browsing |
+| `duplicate_group_id` | `TEXT` | `NULLABLE` | Precomputed duplicate cluster ID (`NULL` for unique files) |
+| `dir_id` | `INTEGER` | `REFERENCES dirs(id)` | Foreign key to normalized `dirs` table |
 | `staleness_score` | `REAL` | `NULLABLE` | Inactivity score `[0.0, 1.0]` |
 | `is_system` | `INTEGER` | `DEFAULT 0` | `1` for OS hierarchy files, `0` for user files |
 | `category` | `TEXT` | `DEFAULT 'user'` | `user`, `system_protected`, `system_log`, `system_cache`, `crash_dump`, `temp` |
 | `last_scanned_at` | `INTEGER` | `NOT NULL` | Timestamp of most recent scan seeing this file |
 
-### 2.2 `scan_snapshots`
+### 2.3 `duplicate_groups` (Materialized Summary Table)
+Rebuilt atomically inside `AssignDuplicateGroups()` and incrementally maintained in `DeleteFileByID()`.
 
-Time-series input for pure-Go forecasting (`internal/ml/`).
+| Column | Type | Constraints | Description |
+| :--- | :--- | :--- | :--- |
+| `content_hash` | `TEXT` | `NOT NULL` (PK) | Shared SHA-256 digest |
+| `file_size` | `INTEGER` | `NOT NULL` (PK) | Shared byte size |
+| `copy_count` | `INTEGER` | `NOT NULL` | Total file rows in group (`>= 2`) |
+| `unique_inodes` | `INTEGER` | `NOT NULL` | Distinct physical inodes (hardlink-aware) |
+| `wasted_bytes` | `INTEGER` | `NOT NULL` | `max(0, unique_inodes - 1) * file_size` |
+
+### 2.4 `scan_snapshots`
 
 | Column | Type | Constraints | Description |
 | :--- | :--- | :--- | :--- |
@@ -55,9 +71,8 @@ Time-series input for pure-Go forecasting (`internal/ml/`).
 | `total_files` | `INTEGER` | `NULLABLE` | Regular files indexed |
 | `total_bytes` | `INTEGER` | `NULLABLE` | Total bytes indexed |
 
-### 2.3 `actions_log`
-
-Immutable audit trail for cleanup actions. Rows are **never deleted** on restore; instead `status` flips to `'restored'` with `restored_at`.
+### 2.5 `actions_log`
+Immutable audit trail. Rows are **never deleted** on restore; `status` updates to `'restored'` with `restored_at`.
 
 | Column | Type | Constraints | Description |
 | :--- | :--- | :--- | :--- |
@@ -72,18 +87,19 @@ Immutable audit trail for cleanup actions. Rows are **never deleted** on restore
 
 ---
 
-## 3. Indexes
+## 3. Active Indexes
+
+Dead indexes `idx_files_dup_ext`, `idx_files_stale_score_ext`, and legacy `idx_files_parent` were removed in schema **v2**.
 
 ```sql
 CREATE INDEX IF NOT EXISTS idx_files_size ON files(size);
 CREATE INDEX IF NOT EXISTS idx_files_hash ON files(content_hash);
 CREATE INDEX IF NOT EXISTS idx_files_dup_group ON files(duplicate_group_id);
-CREATE INDEX IF NOT EXISTS idx_files_parent ON files(parent_path);
+CREATE INDEX IF NOT EXISTS idx_files_dir_id ON files(dir_id);
 CREATE INDEX IF NOT EXISTS idx_files_mtime ON files(mtime);
 CREATE INDEX IF NOT EXISTS idx_files_staleness ON files(staleness_score);
 CREATE INDEX IF NOT EXISTS idx_files_category ON files(category);
-CREATE INDEX IF NOT EXISTS idx_files_dup_ext ON files(duplicate_group_id, extension);
-CREATE INDEX IF NOT EXISTS idx_files_stale_score_ext ON files(staleness_score, extension);
+CREATE INDEX IF NOT EXISTS idx_dup_groups_wasted ON duplicate_groups(wasted_bytes DESC, file_size DESC);
 CREATE INDEX IF NOT EXISTS idx_snapshots_scanned_at ON scan_snapshots(scanned_at);
 CREATE INDEX IF NOT EXISTS idx_snapshots_root ON scan_snapshots(root_path);
 CREATE INDEX IF NOT EXISTS idx_actions_performed_at ON actions_log(performed_at);
@@ -91,19 +107,9 @@ CREATE INDEX IF NOT EXISTS idx_actions_performed_at ON actions_log(performed_at)
 
 ---
 
-## 4. Key Query Patterns
+## 4. In-Memory Summary Cache (`internal/db/cache.go`)
 
-- **Hardlink-aware duplicate waste** (used consistently in both `GetStorageStats` and `GetDuplicateGroupsPaginated`):
-  ```sql
-  SELECT COUNT(*), COALESCE(SUM(CASE WHEN wasted > 0 THEN wasted ELSE 0 END), 0), COALESCE(SUM(copies), 0)
-  FROM (
-      SELECT (COUNT(DISTINCT CASE WHEN inode > 0 THEN inode ELSE id END) - 1) * size AS wasted,
-             COUNT(*) AS copies
-      FROM files
-      WHERE duplicate_group_id IS NOT NULL AND duplicate_group_id != ''
-      GROUP BY duplicate_group_id, size
-  );
-  ```
-- **Newest snapshots chronologically** (`GetSnapshots` / `GetSnapshotsByRoot`): queries `ORDER BY scanned_at DESC, id DESC LIMIT ?` in a subquery and orders the outer result `ASC` so the chart always receives the latest N points in time order.
-- **Wildcard-safe prefix matching**: `PruneDeletedFiles`, `GetSnapshotsByRoot`, and `BrowseDirectory` escape `\`, `%`, and `_` and pass `ESCAPE '\'` to `LIKE`.
-- **Aligned staleness threshold**: `GetStorageStats` and `/api/v1/files/stale` both default to `min_score >= 0.05` and `days = 30`.
+- Atomic generation counter (`gen`) bumped automatically at every commit point (`UpsertFileBatch`, `PruneDeletedFiles`, `BatchUpdateContentHashes`, `AssignDuplicateGroups`, `BatchUpdateStalenessScores`, `DeleteFileByID`, `RecordSnapshot`).
+- Caches `GetStorageStats()`, `GetDuplicateBreakdown()`, and `GetStaleBreakdown()` with defensive copies (safe against caller mutation) and stale-write rejection (refuses to commit a query result if `gen` changed mid-flight).
+- Daemon calls `StartCacheWarmer(ctx)` to debounce (`150ms`) bursts of mutations into a single background refresh while keeping startup instant (`~6.9 ms`).
+- See [09. Empirical Performance Baseline Audit](09-performance-baseline-audit.md) for measured cold vs. warm timings.

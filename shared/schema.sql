@@ -1,5 +1,10 @@
--- Canonical SQLite Schema for Dentry — Intelligent Dentry
--- Single source of truth across Go Core, Python Analytics/Forecasting, and GUI Shell.
+-- Canonical SQLite Schema for Dentry — Intelligent Storage Optimizer (v2)
+-- Single source of truth across Go Core and Fyne Desktop UI.
+
+CREATE TABLE IF NOT EXISTS dirs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT NOT NULL UNIQUE
+);
 
 CREATE TABLE IF NOT EXISTS files (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -12,7 +17,7 @@ CREATE TABLE IF NOT EXISTS files (
     extension TEXT,
     content_hash TEXT,
     duplicate_group_id TEXT,             -- Identifies confirmed duplicate cluster
-    parent_path TEXT,                    -- Immediate parent directory for fast tree browsing
+    dir_id INTEGER REFERENCES dirs(id),  -- Normalized parent directory FK (replaces repeated parent_path text)
     staleness_score REAL,
     is_system INTEGER DEFAULT 0,         -- 1 if file resides in OS system paths, 0 for user files
     category TEXT DEFAULT 'user',        -- 'user', 'system_protected', 'system_log', 'system_cache', 'crash_dump', 'temp'
@@ -22,12 +27,21 @@ CREATE TABLE IF NOT EXISTS files (
 CREATE INDEX IF NOT EXISTS idx_files_size ON files(size);
 CREATE INDEX IF NOT EXISTS idx_files_hash ON files(content_hash);
 CREATE INDEX IF NOT EXISTS idx_files_dup_group ON files(duplicate_group_id);
-CREATE INDEX IF NOT EXISTS idx_files_parent ON files(parent_path);
+CREATE INDEX IF NOT EXISTS idx_files_dir_id ON files(dir_id);
 CREATE INDEX IF NOT EXISTS idx_files_mtime ON files(mtime);
 CREATE INDEX IF NOT EXISTS idx_files_staleness ON files(staleness_score);
 CREATE INDEX IF NOT EXISTS idx_files_category ON files(category);
-CREATE INDEX IF NOT EXISTS idx_files_dup_ext ON files(duplicate_group_id, extension);
-CREATE INDEX IF NOT EXISTS idx_files_stale_score_ext ON files(staleness_score, extension);
+
+CREATE TABLE IF NOT EXISTS duplicate_groups (
+    content_hash TEXT NOT NULL,
+    file_size INTEGER NOT NULL,
+    copy_count INTEGER NOT NULL,
+    unique_inodes INTEGER NOT NULL,
+    wasted_bytes INTEGER NOT NULL,
+    PRIMARY KEY (content_hash, file_size)
+);
+
+CREATE INDEX IF NOT EXISTS idx_dup_groups_wasted ON duplicate_groups(wasted_bytes DESC, file_size DESC);
 
 CREATE TABLE IF NOT EXISTS scan_snapshots (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

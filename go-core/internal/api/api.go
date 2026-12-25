@@ -126,6 +126,14 @@ func (s *Server) Start(ctx context.Context) error {
 		}(ln)
 	}
 
+	// Background coalesced cache warmer: keeps startup instant (no pre-calc on boot)
+	// and rebuilds summaries automatically in the background after mutations.
+	s.scanWg.Add(1)
+	go func() {
+		defer s.scanWg.Done()
+		s.db.StartCacheWarmer(s.baseCtx)
+	}()
+
 	select {
 	case <-ctx.Done():
 		log.Println("[API] Shutting down server gracefully...")

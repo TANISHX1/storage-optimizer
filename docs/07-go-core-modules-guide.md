@@ -10,7 +10,7 @@ Concise module-by-module reference matching the current implementation in [`go-c
 | :--- | :--- | :--- |
 | `internal/models` | Shared structs, `FileCategory` enum, DTOs, `DiskUsage` | — |
 | `internal/scanner` | Mutex/cond `dirQueue` walker, `os.Lstat`, `syscall.Stat_t` (`Ino`/`Dev`/`Atim`/`Mtim`), root-anchored `ClassifyPath` | `scanner_test.go` |
-| `internal/db` | SQLite WAL pool, canonical `schema.sql` loader, migrations, `BatchWriter` funnel, lock-friendly pruning, hardlink-aware queries | `db_test.go` |
+| `internal/db` | SQLite WAL pool, `PRAGMA user_version = 2` migrations, `dirs` + `duplicate_groups`, `BatchWriter` funnel, generation-versioned summary cache (`cache.go`) | `db_test.go` |
 | `internal/dedup` | Multi-pass dedup: SQL size filter → 4 KiB partial hash → streaming 64 KiB SHA-256 → atomic `AssignDuplicateGroups` | `dedup_test.go` |
 | `internal/stale` | Exponential decay staleness scoring (`0.70*mtime + 0.30*atime`) + category/path weights | `stale_test.go` |
 | `internal/ml` | Pure-Go Linear / Poly2 / Holt damped-trend forecasting, holdout selection, `syscall.Statfs`, recommendations | `ml_test.go` |
@@ -41,12 +41,14 @@ Key entities (exact fields in [`models.go`](file:///home/blazex/Documents/git/st
 
 ## 3. `internal/db`
 
-- `Open(dbPath, schemaPath)` applies WAL PRAGMAs, runs idempotent `ALTER TABLE` migrations (failing on real errors), and executes `shared/schema.sql`.
+- `Open(dbPath, schemaPath)` applies WAL PRAGMAs, runs versioned `runMigrations()` via `PRAGMA user_version = 2` (skipping repeated backfills so normal startup is `~5–7 ms`), and executes `shared/schema.sql`.
+- Normalizes repeated `parent_path` strings into `dirs(id, path)` + `files.dir_id`, drops dead indexes (`idx_files_dup_ext`, `idx_files_stale_score_ext`, `idx_files_parent`), and maintains a materialized `duplicate_groups` summary table (rebuilt in `AssignDuplicateGroups()`, incrementally updated in `DeleteFileByID()`).
+- [`cache.go`](file:///home/blazex/Documents/git/storage-optimizer/go-core/internal/db/cache.go) caches `GetStorageStats()`, `GetDuplicateBreakdown()`, and `GetStaleBreakdown()` keyed by an atomic generation counter bumped at every write commit point, with defensive copies and a debounced (`150ms`) `StartCacheWarmer(ctx)` run by the daemon.
 - `BatchWriter(ctx, inChan, 500, 50ms, errChan)` funnels all writes into one goroutine; on cancel/close it flushes with a fresh 10s context so no buffered rows are dropped.
 - `PruneDeletedFiles()` queries candidates under `RLock`, runs `os.Lstat` **outside** any lock, then deletes missing rows inside one transaction.
-- `GetStorageStats()` uses `getCategoryBreakdownLocked()` (no recursive `RLock()` deadlock) and the exact same hardlink-aware wasted-bytes SQL as `GetDuplicateGroupsPaginated()`.
+- `GetStorageStats()` uses `getCategoryBreakdownLocked()` (no recursive `RLock()` deadlock) and reads totals directly from `duplicate_groups`.
 - `GetSnapshots()` / `GetSnapshotsByRoot()` return the **newest** N snapshots ordered chronologically.
-- `escapeLike()` protects `LIKE` prefix queries against `%`, `_`, and `\`.
+- `BrowseDirectory()` joins `dirs` using a B-tree range scan (`d.path >= ? AND d.path < ?`).
 
 ---
 
