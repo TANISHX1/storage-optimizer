@@ -1,132 +1,118 @@
 # 03 — Concurrency & Data Flow
 
-This document details the goroutine lifecycle, channel buffering, backpressure, incremental synchronization, and data synchronization patterns.
+This document details the goroutine lifecycle, queue design, backpressure, incremental synchronization, and multi-pass deduplication pipeline in `go-core/`.
 
 ---
 
-## 1. Scanner Concurrency Model
+## 1. Scanner Concurrency Model (`internal/scanner`)
 
-The directory scanning pipeline uses a **Bounded Worker Pool with Dynamic Work Discovery**:
+The scanner uses a **Bounded Worker Pool** backed by a mutex/`sync.Cond` **`dirQueue`** instead of a fixed-capacity self-feeding channel:
 
-```
-                          ┌───────────────────────┐
-                          │   Root Path Enqueued  │
-                          └───────────┬───────────┘
-                                      │
-                                      ▼
-                        ┌───────────────────────────┐
-                        │   dirChan (Work Queue)    │
-                        │   chan string, cap: 10000 │
-                        └─────────────┬─────────────┘
-                                      │
-                ┌─────────────────────┼─────────────────────┐
-                ▼                     ▼                     ▼
-         ┌──────────────┐      ┌──────────────┐      ┌──────────────┐
-         │ Worker #1    │      │ Worker #2    │      │ Worker #N    │
-         └──────┬───────┘      └──────┬───────┘      └──────┬───────┘
-                │                     │                     │
-                ├─► Discovered Subdirs ┴─► Enqueue to dirChan (atomic.Add(&active, +1))
-                │
-                └─► Discovered Regular Files (Classified & Tagged)
-                                      │
-                                      ▼
-                        ┌───────────────────────────┐
-                        │   metaChan (Backpressure) │
-                        │   chan models.FileMetadata│
-                        │   cap: 4096               │
-                        └─────────────┬─────────────┘
-                                      │
-                                      ▼
-                        ┌───────────────────────────┐
-                        │ DB BatchWriter Goroutine  │
-                        └─────────────┬─────────────┘
-                                      │ (500 items / 50ms per tx)
-                                      ▼
-                        ┌───────────────────────────┐
-                        │    SQLite WAL Database    │
-                        └─────────────┬─────────────┘
-                                      │
-                                      ▼ (Post-Scan Stage)
-                        ┌───────────────────────────┐
-                        │   PruneDeletedFiles()     │ -> Purges removed files
-                        └───────────────────────────┘
+```text
+                    ┌───────────────────────┐
+                    │   Root Path Enqueued  │
+                    └───────────┬───────────┘
+                                ▼
+                  ┌───────────────────────────┐
+                  │  dirQueue (slice + Cond)  │
+                  │  unbounded; zero self-    │
+                  │  deadlock on deep trees   │
+                  └─────────────┬─────────────┘
+                                │
+          ┌─────────────────────┼─────────────────────┐
+          ▼                     ▼                     ▼
+   ┌──────────────┐      ┌──────────────┐      ┌──────────────┐
+   │ Worker #1    │      │ Worker #2    │      │ Worker #N    │
+   └──────┬───────┘      └──────┬───────┘      └──────┬───────┘
+          │                     │                     │
+          ├─► Discovered Subdirs ┴─► q.doneAndPush(subdirs, &active)
+          │
+          └─► Regular Files (os.Lstat + Stat_t + ClassifyPath)
+                                │
+                                ▼
+                  ┌───────────────────────────┐
+                  │ metaChan (Backpressure)   │
+                  │ chan FileMetadata (4096)  │
+                  └─────────────┬─────────────┘
+                                ▼
+                  ┌───────────────────────────┐
+                  │ DB BatchWriter Goroutine  │ (500 rows / 50ms)
+                  └─────────────┬─────────────┘
+                                ▼
+                  ┌───────────────────────────┐
+                  │   SQLite WAL Database     │
+                  └─────────────┬─────────────┘
+                                ▼ (Post-Scan)
+                  ┌───────────────────────────┐
+                  │   PruneDeletedFiles()     │ (lstat outside DB lock)
+                  └───────────────────────────┘
 ```
 
-### Dynamic Work Discovery & Atomic In-Flight Counter
-Because directory trees are discovered dynamically as workers traverse subfolders, standard static `sync.WaitGroup` patterns can cause deadlocks if workers finish their current item before child items are queued.
-
-To guarantee deadlock-free termination:
-1. An atomic counter `activeTasks` tracks all pending and active directory scans.
-2. When the root directory is enqueued: `activeTasks = 1`.
-3. When a worker discovers $K$ subdirectories: `atomic.AddInt64(&activeTasks, K)` before sending them to `dirChan`.
-4. When a worker finishes processing a directory: `remaining := atomic.AddInt64(&activeTasks, -1)`.
-5. When `remaining == 0`, all directories have been fully processed. The scanner safely closes `dirChan`, causing all workers to cleanly exit their `for dir := range dirChan` loops.
+### Deadlock-Free Termination
+Earlier designs used a fixed-size `dirChan` (`cap: 10000`) where workers could all block sending subdirectories back into the same channel on wide/deep trees. `dirQueue` eliminates that completely:
+1. `q.pop()` blocks on `sync.Cond.Wait()` when `items` is empty, exiting cleanly when `active == 0 && len(items) == 0` or `ctx` is canceled.
+2. Each worker collects discovered subdirectories locally in a slice while scanning a single directory.
+3. `q.doneAndPush(subdirs, &active)` appends all discovered subdirs, decrements `active`, and either closes the queue + broadcasts completion or wakes waiting workers.
+4. `context.AfterFunc` broadcasts immediately on `SIGINT`/`SIGTERM` or daemon shutdown.
 
 ---
 
-## 2. Channel Backpressure
+## 2. Channel Backpressure & Graceful Flush
 
-If filesystem reads are faster than disk persistence (or vice versa), unconstrained buffering can cause unbounded RAM growth.
-
-- `metaChan` is initialized with a bounded capacity of `4096` items.
-- If the SQLite `BatchWriter` slows down (e.g., during disk write spikes), `metaChan` fills up.
-- Workers trying to send to a full channel naturally block on `metaChan <- meta`.
-- This applies **instant backpressure** upstream, throttling directory traversal without consuming additional heap memory.
+- `metaChan` has a bounded capacity of `4096`. If SQLite writes spike, workers naturally block on `metaChan <- meta` — applying upstream backpressure with flat RAM usage.
+- On channel close or context cancellation, `BatchWriter` flushes remaining buffered rows using a **fresh 10-second timeout context**, ensuring in-flight metadata is not lost during graceful shutdown.
+- Write errors sent to `errChan` are drained and logged by dedicated reader goroutines in both the CLI and daemon.
 
 ---
 
-## 3. Incremental Re-Scanning & Deletion Pruning (Phase 4)
+## 3. Incremental Re-Scanning & Lock-Friendly Pruning
 
-In long-running operations and recurring scans, re-scanning unchanged files is redundant:
-
-```
+```text
 [Incoming FileMetadata]
           │
           ▼
-   [UPSERT In DB] ─── Has (mtime, size) Changed? ───┐
-          │                                         │
-          ├─► NO  (Unchanged)                       ├─► YES (Modified)
-          │   Preserve content_hash                 │   Invalidate content_hash = NULL
-          │   Preserve staleness_score              │   Invalidate staleness_score = NULL
-          │   Update last_scanned_at                │   Update last_scanned_at
+   [UPSERT in SQLite] ─── Did (mtime, size) change? ───┐
+          │                                            │
+          ├─► NO  → Keep content_hash,                 ├─► YES → Reset content_hash = NULL,
+          │         duplicate_group_id,                │         duplicate_group_id = NULL,
+          │         staleness_score;                   │         staleness_score = NULL (if mtime changed)
+          │         update last_scanned_at             │
 ```
 
-### Post-Scan Deletion Reconciliation:
-- After `metaChan` drains and the transaction closes, `database.PruneDeletedFiles()` queries all records within the scan root where `last_scanned_at < scanStartTime`.
-- Each candidate is checked with `os.Lstat()`. If the file no longer exists, it is deleted from the SQLite database in an atomic batch.
+### Post-Scan Deletion Reconciliation (`PruneDeletedFiles`)
+1. Under `RLock`, query `(id, path)` where `(path = ? OR path LIKE ? ESCAPE '\') AND last_scanned_at < ?`.
+2. Release the DB lock before running `os.Lstat(path)` on candidates (prevents stalling concurrent API reads).
+3. Collect paths returning `os.IsNotExist` and delete them inside a single write transaction.
 
 ---
 
-## 4. Two-Pass Duplicate Detection Pipeline
+## 4. Multi-Pass Duplicate Detection Pipeline (`internal/dedup`)
 
-```
-  [All Files in DB]
+```text
+  [All Indexed Files]
           │
           ▼
-  ┌────────────────────────────────────────────────────────┐
-  │ Pass 1: Size-Bucket Query (Candidate Filtering)        │
-  │ SELECT size FROM files GROUP BY size HAVING COUNT(*) > 1│
-  └────────────────────────┬───────────────────────────────┘
-                           │
-                           ▼ (Candidate Files Only - Excludes 90%+ Uniques)
-  ┌────────────────────────────────────────────────────────┐
-  │ Pass 2: Bounded Worker Pool (Streaming SHA-256)        │
-  │ • Fixed 64 KB RAM streaming buffer per worker          │
-  │ • Hardware-accelerated 64-byte block compression loop  │
-  │ • Batch update content_hash into SQLite                │
-  └────────────────────────┬───────────────────────────────┘
-                           │
-                           ▼
-  ┌────────────────────────────────────────────────────────┐
-  │ Duplicates Query & Inode Hardlink Filtering            │
-  │ • Matches identical (size, content_hash)               │
-  │ • Inodes compared: Hardlinks excluded from waste total │
-  │ • Aggregates reclaimable wasted storage                │
-  └────────────────────────────────────────────────────────┘
+  Pass 1: SQL Size-Bucket Filter
+  SELECT ... WHERE size > 0 AND size IN (
+      SELECT size FROM files WHERE size > 0 GROUP BY size HAVING COUNT(*) > 1
+  )
+          │ (eliminates unique-sized files with zero file I/O)
+          ▼
+  Pass 1.5: 4 KiB Partial-Hash Pre-Filter
+  • Bounded worker pool + bounded channels (cap: 1024)
+  • io.LimitReader(f, 4096) → SHA-256
+  • Groups by (size, partialHash); discards singletons
+          │
+          ▼
+  Pass 2: Full Streaming SHA-256 Hashing
+  • Fixed 64 KiB reusable buffer per worker (io.CopyBuffer)
+  • Batch updates content_hash every 500 rows / 50ms
+          │
+          ▼
+  Pass 3: Atomic Cluster Assignment (AssignDuplicateGroups)
+  • Single transaction populates duplicate_group_id via temp table on (content_hash, size)
+          │
+          ▼
+  Hardlink-Aware Aggregation
+  • Wasted bytes = (COUNT(DISTINCT CASE WHEN inode > 0 THEN inode ELSE id END) - 1) * size
 ```
-
-### Key Principles:
-1. **Pass 1 Never Declares Duplicates**: It only isolates candidates that share matching sizes.
-2. **Pass 2 Confirms Byte-Level Identity**: Only matching SHA-256 fingerprints prove identical byte contents.
-3. **Hardlink Handling**: Files with identical Inodes reference the same physical disk blocks and are recognized accordingly.
-

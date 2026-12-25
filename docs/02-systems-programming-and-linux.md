@@ -39,20 +39,24 @@ Go's standard `os.FileInfo` interface is designed to be cross-platform, hiding O
 ```go
 if stat, ok := info.Sys().(*syscall.Stat_t); ok {
     inode = uint64(stat.Ino)
+    dev = uint64(stat.Dev)
     atime = time.Unix(stat.Atim.Sec, stat.Atim.Nsec)
     mtime = time.Unix(stat.Mtim.Sec, stat.Mtim.Nsec)
 }
 ```
 
-### Inodes (`stat.Ino`) & Hardlink Detection
-- An Inode (Index Node) describes a physical filesystem object on disk.
-- **Hardlinks**: Multiple file paths sharing the exact same Inode number point to the exact same physical disk blocks.
-- **Deduplication Logic**: When two identical files are identified, the engine compares their Inodes. If `InodeA == InodeB`, they are recognized as hardlinks and are **not** counted as wasted redundant disk space.
+### Inodes (`stat.Ino`), Device IDs (`stat.Dev`) & Hardlink Detection
+- An Inode describes a physical filesystem object on a specific device (`stat.Dev`).
+- **Hardlinks**: Multiple file paths on the same device sharing the same Inode point to identical physical disk blocks.
+- **Deduplication & Safety**: Duplicate wasted-byte calculations use `COUNT(DISTINCT CASE WHEN inode > 0 THEN inode ELSE id END) - 1`, and pre-action checks verify both `inode` and `dev` to prevent cross-filesystem inode collisions.
 
 ### Access Time (`atime`) vs Modification Time (`mtime`)
-- **`mtime` (`stat.Mtim`)**: The timestamp when file contents were last modified (updated on `write()`, `truncate()`).
-- **`atime` (`stat.Atim`)**: The timestamp when the file was last read (`read()`, `execve()`).
-- **Linux `relatime` Mount Option**: Modern Linux kernels only update `atime` if it is older than `mtime` or after 24 hours. The staleness engine uses `mtime` as the primary ground truth and `atime` as a supplementary indicator.
+- **`mtime` (`stat.Mtim`)**: Last content modification (`write()`, `truncate()`).
+- **`atime` (`stat.Atim`)**: Last read (`read()`, `execve()`).
+- **Linux `relatime` Mount Option**: Modern Linux kernels only update `atime` if older than `mtime` or once per 24h. The staleness engine computes `effectiveAgeDays = 0.70*mtimeAge + 0.30*atimeAge`.
+
+### Real Partition Capacity (`syscall.Statfs`)
+`internal/ml/disk.go` calls `statfs(2)` directly to obtain actual total, free, available, and used partition bytes rather than relying on hardcoded capacity estimates.
 
 ---
 
@@ -62,12 +66,14 @@ Linux organizes system-level data across well-defined root hierarchies. During d
 
 | Category | Typical Linux Paths | Nature & Lifecycle | Safety Rule |
 | :--- | :--- | :--- | :--- |
-| `system_protected` | `/etc`, `/usr`, `/boot`, `/lib`, `/bin`, `/opt` | Critical operating system binaries and configuration | **STRICTLY PROTECTED**: Staleness weight = `0.01`, cannot be deleted. |
-| `system_log` | `/var/log`, `/var/adm`, `*.log`, `*.syslog` | Diagnostic logs, journald archives, syslog files | **CLEANUP CANDIDATE**: Staleness boost = `1.30`. |
-| `crash_dump` | `/var/crash`, `/var/lib/systemd/coredump`, `*.core`, `*.dmp` | Application crash memory dumps | **HIGH-VALUE CLEANUP**: Staleness boost = `1.40`. |
-| `temp` | `/tmp`, `/var/tmp`, `/dev/shm`, `*.lock`, `*.tmp` | Ephemeral sockets, locks, runtime scratchpads | **HIGH-VALUE CLEANUP**: Staleness boost = `1.35`. |
-| `system_cache` | `/var/cache`, `/var/spool`, `/root/.cache` | APT/Pacman packages, font caches, thumbnails | **MODERATE CLEANUP**: Staleness boost = `1.15`. |
-| `user` | `/home/...`, `/media/...`, `/mnt/...` | User documents, developer repositories, personal media | Analyzed according to standard decay rules. |
+| `system_protected` | `/usr/`, `/bin/`, `/sbin/`, `/lib/`, `/etc/`, `/boot/`, `/sys/`, `/proc/`, `/dev/`, `/opt/`, `/var/`* | Critical operating system binaries and configuration | **Strictly protected**: Staleness weight = `0.01`, deletion blocked. |
+| `system_log` | `/var/log/`, `*.log`, `*.log.*` | Diagnostic logs and rotated archives | **Cleanup candidate**: Staleness weight = `1.35`. |
+| `crash_dump` | `/var/crash/`, `/var/lib/systemd/coredump/`, `*.core`, `*.dmp`, `*.crash` | Application crash memory dumps | **High-value cleanup**: Staleness weight = `1.40`. |
+| `temp` | `/tmp/`, `/var/tmp/`, `*.tmp`, `*.temp` | Ephemeral scratch files | **High-value cleanup**: Staleness weight = `1.30`. |
+| `system_cache` | `/var/cache/`, `/var/spool/` | System package & spool caches | **Moderate cleanup**: Staleness weight = `1.10`. |
+| `user` | `/home/...`, project dirs (even `venv/bin/`, `src/lib/`) | User documents, repos, personal media | Standard decay (`1.00`, code `0.50`, deps `0.25`, config/dot `0.10–0.15`, VCS `0.05`). |
+
+*\*OS prefixes are checked with `strings.HasPrefix` on cleaned paths, never `strings.Contains`, so user projects containing `/bin/`, `/lib/`, or `/etc/` remain `user`.*
 
 ---
 
@@ -76,7 +82,7 @@ Linux organizes system-level data across well-defined root hierarchies. During d
 Every open file or directory in Linux consumes an OS File Descriptor (FD). Linux enforces a per-process limit (`ulimit -n`, typically 1024).
 
 - **Unbounded Recursion**: Spawning a new goroutine for every directory opens thousands of FDs simultaneously, crashing with `EMFILE: too many open files`.
-- **Bounded Pool**: Our scanner maintains a fixed pool of worker goroutines (`runtime.NumCPU()`). Each worker opens a directory, calls `Readdirnames()`, closes the FD immediately, and feeds child directories back into a bounded work channel. Peak open file descriptors never exceed $O(\text{workers})$.
+- **Bounded Pool**: Our scanner maintains a fixed pool of worker goroutines (`runtime.NumCPU()` by default) fed by a mutex/cond-backed `dirQueue`. Each worker opens a directory, calls `Readdirnames(-1)`, closes the FD immediately, and appends child directories back to the queue without blocking. Peak open file descriptors never exceed $O(\text{workers})$.
 
 ---
 
@@ -126,9 +132,10 @@ To ensure deleted files appear in the user's native Linux desktop trash bin (GNO
 ```
 
 ### Format of `.trashinfo` File:
+Each path segment is URL-escaped (preserving `/`) per the FreeDesktop.org specification so paths containing spaces, `#`, `%`, or non-ASCII characters remain valid in Nautilus/Dolphin/Thunar:
 ```ini
 [Trash Info]
-Path=/home/user/Documents/document.pdf
+Path=/home/user/Documents/my%20document.pdf
 DeletionDate=2026-08-14T22:30:00
 ```
-This enables native OS-level inspection, emptying, and restoration directly from the Linux desktop UI.
+On cross-device moves (`EXDEV`), `action.go` falls back to streaming 64 KiB copy + `fsync` + remove, deleting any partial destination file on failure.

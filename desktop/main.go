@@ -23,6 +23,21 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
+type pageMeta struct {
+	key      string
+	title    string
+	subtitle string
+}
+
+var appPages = []pageMeta{
+	{"dashboard", "Dashboard", "Disk usage, reclaimable space, and storage overview"},
+	{"scan", "Scan & Index", "Index directories and record historical snapshots"},
+	{"duplicates", "Duplicates", "Exact SHA-256 duplicate clusters with hardlink detection"},
+	{"stale", "Stale Files", "Inactive files, old logs, caches, and temporary data"},
+	{"forecast", "Forecast", "Storage growth projection based on indexed snapshots"},
+	{"audit", "Trash & Audit", "Restore trashed files and review cleanup history"},
+}
+
 type desktopApp struct {
 	fyneApp   fyne.App
 	win       fyne.Window
@@ -33,60 +48,65 @@ type desktopApp struct {
 	mu           sync.Mutex
 	dupSelected  map[int64]bool
 	staleSelect  map[int64]bool
+	lastDupRep   DedupReport
+	lastStaleRep StaleReport
 	dupPage      int
 	dupTotalPg   int
 	staleDays    int
 	stalePage    int
 	staleTotalPg int
 	selectedRoot string
+	activePage   string
 
-	statusLabel *widget.Label
+	// Chrome
+	navItems   map[string]*navItem
+	pageViews  map[string]fyne.CanvasObject
+	pageHost   *fyne.Container
+	pageTitle  *canvas.Text
+	pageSub    *canvas.Text
+	statusDot  *canvas.Rectangle
+	statusText *canvas.Text
 
 	// Dashboard widgets
-	dashDiskText  *widget.Label
-	dashDiskBar   *widget.ProgressBar
-	dashTotalVal  *widget.Label
-	dashTotalSub  *widget.Label
-	dashDupVal    *widget.Label
-	dashDupSub    *widget.Label
-	dashStaleVal  *widget.Label
-	dashStaleSub  *widget.Label
-	dashReclVal   *widget.Label
-	dashCatBox    *fyne.Container
-	dashRecBox    *fyne.Container
+	dashDiskMeta   *canvas.Text
+	dashDiskBar    *segmentedBar
+	dashDiskLegend *fyne.Container
+	kpiTotal       *kpiCard
+	kpiDup         *kpiCard
+	kpiStale       *kpiCard
+	kpiReclaim     *kpiCard
+	dashCatBox     *fyne.Container
+	dashRecBox     *fyne.Container
 
 	// Scan widgets
 	scanPathEntry *widget.Entry
 	scanWorkers   *widget.Slider
-	scanWorkerLbl *widget.Label
+	scanWorkerLbl *canvas.Text
 	scanStartBtn  *widget.Button
 	scanProgress  *widget.ProgressBarInfinite
-	scanStatusLbl *widget.Label
+	scanStatusLbl *canvas.Text
 	snapBox       *fyne.Container
 
 	// Duplicates widgets
-	dupSummaryLbl *widget.Label
+	dupSummaryLbl *canvas.Text
 	dupListBox    *fyne.Container
-	dupPageLbl    *widget.Label
+	dupPageLbl    *canvas.Text
 
 	// Stale widgets
-	staleSummaryLbl *widget.Label
+	staleSummaryLbl *canvas.Text
 	staleListBox    *fyne.Container
-	stalePageLbl    *widget.Label
+	stalePageLbl    *canvas.Text
 
 	// Forecast widgets
-	rootSelect     *widget.Select
-	fcModelVal     *widget.Label
-	fcGrowthVal    *widget.Label
-	fcFullVal      *widget.Label
-	fcStatusLbl    *widget.Label
-	fcChartBox     *fyne.Container
-	fcRecsBox      *fyne.Container
+	rootSelect  *widget.Select
+	kpiFcModel  *kpiCard
+	kpiFcGrowth *kpiCard
+	kpiFcFull   *kpiCard
+	fcChart     *forecastChart
+	fcRecsBox   *fyne.Container
 
 	// Audit widgets
 	auditBox *fyne.Container
-
-	tabs *container.AppTabs
 }
 
 func main() {
@@ -97,24 +117,27 @@ func main() {
 	a := app.NewWithID("dev.dentry.optimizer")
 	a.Settings().SetTheme(dentryTheme{})
 	win := a.NewWindow("Dentry — Storage Optimizer")
-	win.Resize(fyne.NewSize(1120, 740))
+	win.Resize(fyne.NewSize(1160, 760))
 
 	d := &desktopApp{
-		fyneApp:     a,
-		win:         win,
-		client:      NewClient(*sockFlag),
-		sockPath:    *sockFlag,
-		dupSelected: map[int64]bool{},
-		staleSelect: map[int64]bool{},
-		dupPage:     1,
-		dupTotalPg:  1,
-		staleDays:   30,
-		stalePage:   1,
+		fyneApp:      a,
+		win:          win,
+		client:       NewClient(*sockFlag),
+		sockPath:     *sockFlag,
+		dupSelected:  map[int64]bool{},
+		staleSelect:  map[int64]bool{},
+		dupPage:      1,
+		dupTotalPg:   1,
+		staleDays:    30,
+		stalePage:    1,
 		staleTotalPg: 1,
+		navItems:     map[string]*navItem{},
+		pageViews:    map[string]fyne.CanvasObject{},
 	}
 
 	d.ensureDaemon()
 	win.SetContent(d.buildUI())
+	d.selectPage("dashboard")
 
 	win.SetOnClosed(func() {
 		if d.daemonCmd != nil && d.daemonCmd.Process != nil {
@@ -127,7 +150,7 @@ func main() {
 		if *scanFlag != "" {
 			fyne.Do(func() {
 				d.scanPathEntry.SetText(*scanFlag)
-				d.tabs.SelectIndex(1)
+				d.selectPage("scan")
 				d.triggerScan()
 			})
 		}
@@ -140,11 +163,22 @@ func (d *desktopApp) ensureDaemon() {
 	if _, err := d.client.Health(); err == nil {
 		return
 	}
-	bin := findDaemonBinary()
+	bin, projectRoot := findDaemonBinary()
 	if bin == "" {
 		return
 	}
-	cmd := exec.Command(bin, "serve", "--socket", d.sockPath)
+	args := []string{"serve", "--socket", d.sockPath}
+	if projectRoot != "" {
+		dbPath := filepath.Join(projectRoot, "data", "optimizer.db")
+		schemaPath := filepath.Join(projectRoot, "shared", "schema.sql")
+		if _, err := os.Stat(schemaPath); err == nil {
+			args = append(args, "--db", dbPath, "--schema", schemaPath)
+		}
+	}
+	cmd := exec.Command(bin, args...)
+	if projectRoot != "" {
+		cmd.Dir = projectRoot
+	}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
@@ -152,7 +186,7 @@ func (d *desktopApp) ensureDaemon() {
 	}
 	d.daemonCmd = cmd
 
-	deadline := time.Now().Add(4 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := d.client.Health(); err == nil {
 			return
@@ -161,128 +195,216 @@ func (d *desktopApp) ensureDaemon() {
 	}
 }
 
-func findDaemonBinary() string {
-	candidates := []string{
-		"go-core/bin/dentry",
-		"../go-core/bin/dentry",
+func findDaemonBinary() (binPath string, projectRoot string) {
+	type candidate struct {
+		bin  string
+		root string
 	}
+	var list []candidate
 	if exe, err := os.Executable(); err == nil {
-		dir := filepath.Dir(exe)
-		candidates = append([]string{
-			filepath.Join(dir, "dentry"),
-			filepath.Join(dir, "..", "go-core", "bin", "dentry"),
-		}, candidates...)
+		exeDir := filepath.Dir(exe)
+		list = append(list,
+			candidate{filepath.Join(exeDir, "dentry"), filepath.Clean(filepath.Join(exeDir, ".."))},
+			candidate{filepath.Join(exeDir, "..", "..", "go-core", "bin", "dentry"), filepath.Clean(filepath.Join(exeDir, "..", ".."))},
+		)
 	}
-	for _, c := range candidates {
-		if info, err := os.Stat(c); err == nil && !info.IsDir() {
-			return c
+	if cwd, err := os.Getwd(); err == nil {
+		list = append(list,
+			candidate{filepath.Join(cwd, "go-core", "bin", "dentry"), cwd},
+			candidate{filepath.Join(cwd, "..", "go-core", "bin", "dentry"), filepath.Clean(filepath.Join(cwd, ".."))},
+		)
+	}
+	for _, c := range list {
+		if info, err := os.Stat(c.bin); err == nil && !info.IsDir() {
+			return c.bin, c.root
 		}
 	}
 	if p, err := exec.LookPath("dentry"); err == nil {
-		return p
+		return p, ""
 	}
-	return ""
+	return "", ""
 }
 
 func (d *desktopApp) buildUI() fyne.CanvasObject {
-	title := canvas.NewText("Dentry", color.NRGBA{R: 236, G: 240, B: 246, A: 255})
-	title.TextSize = 20
-	title.TextStyle = fyne.TextStyle{Bold: true}
-	subtitle := widget.NewLabel("Native Linux Storage Optimizer  •  Unix Socket + Go ML")
-	subtitle.Importance = widget.LowImportance
+	// Pre-build pages
+	d.pageViews["dashboard"] = d.buildDashboardPage()
+	d.pageViews["scan"] = d.buildScanPage()
+	d.pageViews["duplicates"] = d.buildDuplicatesPage()
+	d.pageViews["stale"] = d.buildStalePage()
+	d.pageViews["forecast"] = d.buildForecastPage()
+	d.pageViews["audit"] = d.buildAuditPage()
 
-	d.statusLabel = widget.NewLabel("Connecting...")
+	sidebar := d.buildSidebar()
+	sideSep := canvas.NewRectangle(colSeparator)
+	sideSep.SetMinSize(fyne.NewSize(1, 0))
+
+	d.pageTitle = canvas.NewText("Dashboard", colTextPrimary)
+	d.pageTitle.TextSize = 20
+	d.pageTitle.TextStyle = fyne.TextStyle{Bold: true}
+	d.pageSub = canvas.NewText("", colTextSecondary)
+	d.pageSub.TextSize = 12.5
+
 	refreshBtn := widget.NewButtonWithIcon("Refresh", theme.ViewRefreshIcon(), func() {
 		go d.refreshAll()
 	})
-	header := container.NewHBox(
-		container.NewVBox(title, subtitle),
-		layout.NewSpacer(),
-		d.statusLabel,
-		refreshBtn,
-	)
-
-	d.tabs = container.NewAppTabs(
-		container.NewTabItemWithIcon("Dashboard", theme.HomeIcon(), d.buildDashboardTab()),
-		container.NewTabItemWithIcon("Scan", theme.SearchIcon(), d.buildScanTab()),
-		container.NewTabItemWithIcon("Duplicates", theme.ContentCopyIcon(), d.buildDuplicatesTab()),
-		container.NewTabItemWithIcon("Stale Files", theme.HistoryIcon(), d.buildStaleTab()),
-		container.NewTabItemWithIcon("Forecast (ML)", theme.StorageIcon(), d.buildForecastTab()),
-		container.NewTabItemWithIcon("Trash & Audit", theme.DeleteIcon(), d.buildAuditTab()),
-	)
-	d.tabs.SetTabLocation(container.TabLocationTop)
-
-	return container.NewBorder(
-		container.NewVBox(container.NewPadded(header), widget.NewSeparator()),
+	header := container.NewBorder(
 		nil, nil, nil,
-		container.NewPadded(d.tabs),
+		container.NewCenter(refreshBtn),
+		container.NewVBox(d.pageTitle, d.pageSub),
 	)
+	headSep := canvas.NewRectangle(colSeparator)
+	headSep.SetMinSize(fyne.NewSize(0, 1))
+
+	d.pageHost = container.NewStack()
+
+	mainArea := container.NewBorder(
+		container.NewVBox(container.NewPadded(header), headSep),
+		nil, nil, nil,
+		container.NewPadded(d.pageHost),
+	)
+
+	return container.NewBorder(nil, nil, container.NewHBox(sidebar, sideSep), nil, mainArea)
 }
 
-func metricCard(label string, val *widget.Label, sub *widget.Label, accent color.NRGBA) fyne.CanvasObject {
-	val.TextStyle = fyne.TextStyle{Bold: true}
-	lbl := widget.NewLabel(label)
-	lbl.Importance = widget.LowImportance
-	sub.Importance = widget.LowImportance
-	bar := canvas.NewRectangle(accent)
-	bar.SetMinSize(fyne.NewSize(4, 0))
-	bg := canvas.NewRectangle(color.NRGBA{R: 26, G: 29, B: 36, A: 255})
-	bg.CornerRadius = 8
-	content := container.NewBorder(nil, nil, bar, nil, container.NewPadded(container.NewVBox(lbl, val, sub)))
+func (d *desktopApp) buildSidebar() fyne.CanvasObject {
+	bg := canvas.NewRectangle(colSidebarBg)
+	bg.SetMinSize(fyne.NewSize(218, 0))
+
+	brand := canvas.NewText("Dentry", colTextPrimary)
+	brand.TextSize = 17
+	brand.TextStyle = fyne.TextStyle{Bold: true}
+	brandSub := canvas.NewText("Storage Optimizer", colTextMuted)
+	brandSub.TextSize = 11.5
+	brandBox := container.NewPadded(container.NewVBox(brand, brandSub))
+
+	addItem := func(key, label string, icon fyne.Resource) *navItem {
+		it := newNavItem(label, icon, func() {
+			d.selectPage(key)
+		})
+		d.navItems[key] = it
+		return it
+	}
+
+	navList := container.NewVBox(
+		sectionLabel("OVERVIEW"),
+		addItem("dashboard", "Dashboard", theme.HomeIcon()),
+		sectionLabel("STORAGE"),
+		addItem("scan", "Scan & Index", theme.SearchIcon()),
+		addItem("duplicates", "Duplicates", theme.ContentCopyIcon()),
+		addItem("stale", "Stale Files", theme.HistoryIcon()),
+		addItem("forecast", "Forecast", theme.StorageIcon()),
+		sectionLabel("SAFETY"),
+		addItem("audit", "Trash & Audit", theme.DeleteIcon()),
+	)
+
+	// Footer daemon status pill
+	d.statusDot = canvas.NewRectangle(colWarning)
+	d.statusDot.CornerRadius = 4
+	d.statusDot.SetMinSize(fyne.NewSize(8, 8))
+	d.statusText = canvas.NewText("Connecting…", colTextSecondary)
+	d.statusText.TextSize = 11.5
+	statusRow := container.NewHBox(container.NewCenter(d.statusDot), d.statusText)
+	statusBg := canvas.NewRectangle(colInputBg)
+	statusBg.CornerRadius = 7
+	statusBg.StrokeColor = colBorder
+	statusBg.StrokeWidth = 1
+	footer := container.NewPadded(container.NewStack(statusBg, container.NewPadded(statusRow)))
+
+	content := container.NewBorder(
+		container.NewVBox(brandBox, widget.NewSeparator()),
+		container.NewVBox(widget.NewSeparator(), footer),
+		nil, nil,
+		container.NewPadded(navList),
+	)
 	return container.NewStack(bg, content)
 }
 
-func (d *desktopApp) buildDashboardTab() fyne.CanvasObject {
-	d.dashDiskText = widget.NewLabel("Partition usage loading...")
-	d.dashDiskBar = widget.NewProgressBar()
-
-	d.dashTotalVal = widget.NewLabel("--")
-	d.dashTotalSub = widget.NewLabel("-- files")
-	d.dashDupVal = widget.NewLabel("--")
-	d.dashDupSub = widget.NewLabel("-- redundant")
-	d.dashStaleVal = widget.NewLabel("--")
-	d.dashStaleSub = widget.NewLabel("30+ days inactive")
-	d.dashReclVal = widget.NewLabel("--")
-	reclSub := widget.NewLabel("Duplicates + stale")
-
-	cards := container.NewGridWithColumns(4,
-		metricCard("Total Indexed", d.dashTotalVal, d.dashTotalSub, color.NRGBA{R: 48, G: 140, B: 255, A: 255}),
-		metricCard("Duplicate Waste", d.dashDupVal, d.dashDupSub, color.NRGBA{R: 255, G: 214, B: 10, A: 255}),
-		metricCard("Stale Storage", d.dashStaleVal, d.dashStaleSub, color.NRGBA{R: 255, G: 159, B: 10, A: 255}),
-		metricCard("Reclaimable", d.dashReclVal, reclSub, color.NRGBA{R: 48, G: 209, B: 88, A: 255}),
-	)
-
-	d.dashCatBox = container.NewVBox(widget.NewLabel("No categories indexed yet."))
-	d.dashRecBox = container.NewVBox(widget.NewLabel("No recommendations yet."))
-
-	diskCard := widget.NewCard("Disk Partition (syscall.Statfs)", "", container.NewVBox(d.dashDiskText, d.dashDiskBar))
-	catCard := widget.NewCard("Storage Categories", "", d.dashCatBox)
-	recCard := widget.NewCard("Top Recommendations", "", d.dashRecBox)
-
-	return container.NewVScroll(container.NewVBox(
-		diskCard,
-		cards,
-		container.NewGridWithColumns(2, catCard, recCard),
-	))
+func (d *desktopApp) selectPage(key string) {
+	d.activePage = key
+	for k, it := range d.navItems {
+		it.SetActive(k == key)
+	}
+	for _, p := range appPages {
+		if p.key == key {
+			d.pageTitle.Text = p.title
+			d.pageTitle.Refresh()
+			d.pageSub.Text = p.subtitle
+			d.pageSub.Refresh()
+			break
+		}
+	}
+	if view, ok := d.pageViews[key]; ok {
+		d.pageHost.Objects = []fyne.CanvasObject{view}
+		d.pageHost.Refresh()
+	}
 }
 
-func (d *desktopApp) buildScanTab() fyne.CanvasObject {
+func (d *desktopApp) buildDashboardPage() fyne.CanvasObject {
+	d.dashDiskMeta = canvas.NewText("Checking partition capacity…", colTextSecondary)
+	d.dashDiskMeta.TextSize = 12.5
+	d.dashDiskBar = newSegmentedBar()
+	d.dashDiskLegend = container.NewHBox()
+
+	diskCard := makeTitledCard(
+		"Disk Overview",
+		"",
+		container.NewVBox(d.dashDiskMeta, d.dashDiskBar, d.dashDiskLegend),
+	)
+
+	d.kpiTotal = newKPICard("Total Indexed", colTextPrimary)
+	d.kpiDup = newKPICard("Duplicate Waste", colDuplicate)
+	d.kpiStale = newKPICard("Stale Storage", colWarning)
+	d.kpiReclaim = newKPICard("Reclaimable", colSuccess)
+
+	kpis := container.NewGridWithColumns(4,
+		d.kpiTotal.root,
+		d.kpiDup.root,
+		d.kpiStale.root,
+		d.kpiReclaim.root,
+	)
+
+	d.dashCatBox = container.NewVBox(mutedLine("No categories indexed yet."))
+	d.dashRecBox = container.NewVBox(mutedLine("No recommendations yet."))
+
+	bottom := container.NewGridWithColumns(2,
+		makeTitledCard("Storage Categories", "Indexed files grouped by classification", d.dashCatBox),
+		makeTitledCard("Recommendations", "Actionable cleanup & capacity guidance", d.dashRecBox),
+	)
+
+	return container.NewVScroll(container.NewVBox(diskCard, kpis, bottom))
+}
+
+func (d *desktopApp) buildScanPage() fyne.CanvasObject {
 	home, _ := os.UserHomeDir()
 	d.scanPathEntry = widget.NewEntry()
-	d.scanPathEntry.SetPlaceHolder("/path/to/scan")
+	d.scanPathEntry.SetPlaceHolder("/path/to/directory")
 	if home != "" {
 		d.scanPathEntry.SetText(filepath.Join(home, "Documents"))
 	}
 
-	browseBtn := widget.NewButtonWithIcon("Browse...", theme.FolderOpenIcon(), func() {
-		dlg := dialog.NewFolderOpen(func(uri fyne.ListableURI, err error) {
+	browseBtn := widget.NewButtonWithIcon("Browse…", theme.FolderOpenIcon(), func() {
+		dialog.NewFolderOpen(func(uri fyne.ListableURI, err error) {
 			if err != nil || uri == nil {
 				return
 			}
 			d.scanPathEntry.SetText(uri.Path())
-		}, d.win)
-		dlg.Show()
+		}, d.win).Show()
 	})
+
+	chips := container.NewHBox(mutedLine("Quick:"))
+	if home != "" {
+		for _, c := range []struct{ label, path string }{
+			{"Documents", filepath.Join(home, "Documents")},
+			{"Downloads", filepath.Join(home, "Downloads")},
+			{"Home", home},
+			{"/tmp", "/tmp"},
+		} {
+			target := c.path
+			chips.Add(widget.NewButton(c.label, func() {
+				d.scanPathEntry.SetText(target)
+			}))
+		}
+	}
 
 	maxW := float64(runtime.NumCPU() * 2)
 	if maxW < 4 {
@@ -291,9 +413,12 @@ func (d *desktopApp) buildScanTab() fyne.CanvasObject {
 	d.scanWorkers = widget.NewSlider(1, maxW)
 	d.scanWorkers.Value = float64(runtime.NumCPU())
 	d.scanWorkers.Step = 1
-	d.scanWorkerLbl = widget.NewLabel(fmt.Sprintf("%d workers", int(d.scanWorkers.Value)))
+	d.scanWorkerLbl = canvas.NewText(fmt.Sprintf("%d workers", int(d.scanWorkers.Value)), colTextPrimary)
+	d.scanWorkerLbl.TextSize = 12.5
+	d.scanWorkerLbl.TextStyle = fyne.TextStyle{Bold: true}
 	d.scanWorkers.OnChanged = func(v float64) {
-		d.scanWorkerLbl.SetText(fmt.Sprintf("%d workers", int(v)))
+		d.scanWorkerLbl.Text = fmt.Sprintf("%d workers", int(v))
+		d.scanWorkerLbl.Refresh()
 	}
 
 	d.scanStartBtn = widget.NewButtonWithIcon("Start Scan", theme.MediaPlayIcon(), func() {
@@ -303,20 +428,24 @@ func (d *desktopApp) buildScanTab() fyne.CanvasObject {
 
 	d.scanProgress = widget.NewProgressBarInfinite()
 	d.scanProgress.Hide()
-	d.scanStatusLbl = widget.NewLabel("Idle")
-	d.snapBox = container.NewVBox(widget.NewLabel("No snapshots recorded yet."))
+	d.scanStatusLbl = canvas.NewText("Ready to scan", colTextSecondary)
+	d.scanStatusLbl.TextSize = 12.5
 
-	form := widget.NewCard("Concurrent Filesystem Scanner", "", container.NewVBox(
-		widget.NewLabel("Target Directory"),
-		container.NewBorder(nil, nil, nil, browseBtn, d.scanPathEntry),
-		container.NewHBox(widget.NewLabel("Worker Pool:"), d.scanWorkerLbl),
-		d.scanWorkers,
-		d.scanStartBtn,
-		d.scanProgress,
-		d.scanStatusLbl,
-	))
+	d.snapBox = container.NewVBox(mutedLine("No snapshots recorded yet."))
 
-	snaps := widget.NewCard("Historical Scan Snapshots", "", d.snapBox)
+	form := makeTitledCard(
+		"Directory Scanner",
+		"Concurrent POSIX traversal with automatic pruning and deduplication",
+		container.NewVBox(
+			container.NewBorder(nil, nil, nil, browseBtn, d.scanPathEntry),
+			chips,
+			container.NewBorder(nil, nil, nil, d.scanWorkerLbl, d.scanWorkers),
+			container.NewHBox(d.scanStartBtn, layout.NewSpacer(), d.scanStatusLbl),
+			d.scanProgress,
+		),
+	)
+
+	snaps := makeTitledCard("Recent Snapshots", "Used for growth tracking and forecasting", d.snapBox)
 	return container.NewVScroll(container.NewVBox(form, snaps))
 }
 
@@ -329,14 +458,14 @@ func (d *desktopApp) triggerScan() {
 	workers := int(d.scanWorkers.Value)
 	d.scanStartBtn.Disable()
 	d.scanProgress.Show()
-	d.scanStatusLbl.SetText("Starting scan on " + path + "...")
+	d.setScanStatus("Scanning "+path+"…", colAccent)
 
 	go func() {
 		if err := d.client.StartScan(path, workers); err != nil {
 			fyne.Do(func() {
 				d.scanStartBtn.Enable()
 				d.scanProgress.Hide()
-				d.scanStatusLbl.SetText("Error: " + err.Error())
+				d.setScanStatus("Error: "+err.Error(), colDanger)
 			})
 			return
 		}
@@ -347,13 +476,13 @@ func (d *desktopApp) triggerScan() {
 				fyne.Do(func() {
 					d.scanStartBtn.Enable()
 					d.scanProgress.Hide()
-					d.scanStatusLbl.SetText("Polling error: " + err.Error())
+					d.setScanStatus("Polling error: "+err.Error(), colDanger)
 				})
 				return
 			}
 			if st.Status == "scanning" {
 				fyne.Do(func() {
-					d.scanStatusLbl.SetText(fmt.Sprintf("Scanning %s — %d files (%s)", st.TargetPath, st.FilesScanned, fmtBytes(st.TotalBytes)))
+					d.setScanStatus(fmt.Sprintf("%d files indexed (%s)", st.FilesScanned, fmtBytes(st.TotalBytes)), colTextSecondary)
 				})
 				continue
 			}
@@ -361,9 +490,9 @@ func (d *desktopApp) triggerScan() {
 				d.scanStartBtn.Enable()
 				d.scanProgress.Hide()
 				if st.Status == "completed" {
-					d.scanStatusLbl.SetText(fmt.Sprintf("Completed: %d files (%s), %d pruned", st.FilesScanned, fmtBytes(st.TotalBytes), st.PrunedRows))
+					d.setScanStatus(fmt.Sprintf("Completed: %d files (%s), %d pruned", st.FilesScanned, fmtBytes(st.TotalBytes), st.PrunedRows), colSuccess)
 				} else {
-					d.scanStatusLbl.SetText("Failed: " + st.Error)
+					d.setScanStatus("Failed: "+st.Error, colDanger)
 				}
 			})
 			d.refreshAll()
@@ -372,21 +501,40 @@ func (d *desktopApp) triggerScan() {
 	}()
 }
 
-func (d *desktopApp) buildDuplicatesTab() fyne.CanvasObject {
-	d.dupSummaryLbl = widget.NewLabel("0 duplicate groups")
-	d.dupListBox = container.NewVBox()
-	d.dupPageLbl = widget.NewLabel("1 / 1")
+func (d *desktopApp) setScanStatus(msg string, col color.Color) {
+	d.scanStatusLbl.Text = msg
+	d.scanStatusLbl.Color = col
+	d.scanStatusLbl.Refresh()
+}
 
+func (d *desktopApp) buildDuplicatesPage() fyne.CanvasObject {
+	d.dupSummaryLbl = canvas.NewText("0 duplicate groups", colTextSecondary)
+	d.dupSummaryLbl.TextSize = 12.5
+	d.dupListBox = container.NewVBox()
+	d.dupPageLbl = canvas.NewText("1 / 1", colTextSecondary)
+	d.dupPageLbl.TextSize = 12
+
+	selectCopiesBtn := widget.NewButton("Select Copies", func() {
+		d.mu.Lock()
+		for _, g := range d.lastDupRep.Groups {
+			for idx, f := range g.Files {
+				if idx > 0 && !f.IsHardlink && f.Category != "system_protected" {
+					d.dupSelected[f.ID] = true
+				}
+			}
+		}
+		d.mu.Unlock()
+		go d.loadDuplicates()
+	})
 	trashBtn := widget.NewButtonWithIcon("Move to Trash", theme.DeleteIcon(), func() {
 		d.confirmAction(d.dupSelected, "trash")
 	})
-	trashBtn.Importance = widget.WarningImportance
 	permBtn := widget.NewButton("Delete Permanently", func() {
 		d.confirmAction(d.dupSelected, "permanent")
 	})
 	permBtn.Importance = widget.DangerImportance
 
-	prevBtn := widget.NewButton("Prev", func() {
+	prevBtn := widget.NewButton("Previous", func() {
 		if d.dupPage > 1 {
 			d.dupPage--
 			go d.loadDuplicates()
@@ -399,36 +547,57 @@ func (d *desktopApp) buildDuplicatesTab() fyne.CanvasObject {
 		}
 	})
 
-	top := container.NewHBox(d.dupSummaryLbl, layout.NewSpacer(), trashBtn, permBtn)
-	bottom := container.NewHBox(layout.NewSpacer(), prevBtn, d.dupPageLbl, nextBtn, layout.NewSpacer())
-	return container.NewBorder(top, bottom, nil, nil, container.NewVScroll(d.dupListBox))
+	top := container.NewHBox(d.dupSummaryLbl, layout.NewSpacer(), selectCopiesBtn, trashBtn, permBtn)
+	bottom := container.NewHBox(layout.NewSpacer(), prevBtn, container.NewCenter(d.dupPageLbl), nextBtn, layout.NewSpacer())
+	return container.NewBorder(
+		container.NewVBox(top, widget.NewSeparator()),
+		container.NewVBox(widget.NewSeparator(), bottom),
+		nil, nil,
+		container.NewVScroll(d.dupListBox),
+	)
 }
 
-func (d *desktopApp) buildStaleTab() fyne.CanvasObject {
-	d.staleSummaryLbl = widget.NewLabel("0 stale files")
+func (d *desktopApp) buildStalePage() fyne.CanvasObject {
+	d.staleSummaryLbl = canvas.NewText("0 stale files", colTextSecondary)
+	d.staleSummaryLbl.TextSize = 12.5
 	d.staleListBox = container.NewVBox()
-	d.stalePageLbl = widget.NewLabel("1 / 1")
+	d.stalePageLbl = canvas.NewText("1 / 1", colTextSecondary)
+	d.stalePageLbl.TextSize = 12
 
-	dayButtons := container.NewHBox()
+	ageBar := container.NewHBox(mutedLine("Inactive:"))
 	for _, days := range []int{30, 60, 90, 180, 365} {
 		dd := days
-		dayButtons.Add(widget.NewButton(fmt.Sprintf("%dd", dd), func() {
+		label := fmt.Sprintf("%dd", dd)
+		if dd == 365 {
+			label = "1y"
+		}
+		ageBar.Add(widget.NewButton(label, func() {
 			d.staleDays = dd
 			d.stalePage = 1
 			go d.loadStale()
 		}))
 	}
 
-	trashBtn := widget.NewButtonWithIcon("Trash Selected", theme.DeleteIcon(), func() {
+	junkBtn := widget.NewButton("Select Junk Only", func() {
+		d.mu.Lock()
+		for _, f := range d.lastStaleRep.Files {
+			switch f.Category {
+			case "temp", "system_cache", "system_log", "crash_dump":
+				d.staleSelect[f.ID] = true
+			}
+		}
+		d.mu.Unlock()
+		go d.loadStale()
+	})
+	trashBtn := widget.NewButtonWithIcon("Move to Trash", theme.DeleteIcon(), func() {
 		d.confirmAction(d.staleSelect, "trash")
 	})
-	trashBtn.Importance = widget.WarningImportance
 	permBtn := widget.NewButton("Delete Permanently", func() {
 		d.confirmAction(d.staleSelect, "permanent")
 	})
 	permBtn.Importance = widget.DangerImportance
 
-	prevBtn := widget.NewButton("Prev", func() {
+	prevBtn := widget.NewButton("Previous", func() {
 		if d.stalePage > 1 {
 			d.stalePage--
 			go d.loadStale()
@@ -442,47 +611,53 @@ func (d *desktopApp) buildStaleTab() fyne.CanvasObject {
 	})
 
 	top := container.NewVBox(
-		container.NewHBox(widget.NewLabel("Inactive for:"), dayButtons, layout.NewSpacer(), trashBtn, permBtn),
+		container.NewHBox(ageBar, layout.NewSpacer(), junkBtn, trashBtn, permBtn),
 		d.staleSummaryLbl,
 	)
-	bottom := container.NewHBox(layout.NewSpacer(), prevBtn, d.stalePageLbl, nextBtn, layout.NewSpacer())
-	return container.NewBorder(top, bottom, nil, nil, container.NewVScroll(d.staleListBox))
+	bottom := container.NewHBox(layout.NewSpacer(), prevBtn, container.NewCenter(d.stalePageLbl), nextBtn, layout.NewSpacer())
+	return container.NewBorder(
+		container.NewVBox(top, widget.NewSeparator()),
+		container.NewVBox(widget.NewSeparator(), bottom),
+		nil, nil,
+		container.NewVScroll(d.staleListBox),
+	)
 }
 
-func (d *desktopApp) buildForecastTab() fyne.CanvasObject {
+func (d *desktopApp) buildForecastPage() fyne.CanvasObject {
 	d.rootSelect = widget.NewSelect([]string{}, func(selected string) {
 		if selected != d.selectedRoot {
 			d.selectedRoot = selected
 			go d.loadAnalysis()
 		}
 	})
-	d.fcModelVal = widget.NewLabel("--")
-	d.fcGrowthVal = widget.NewLabel("--")
-	d.fcFullVal = widget.NewLabel("--")
-	d.fcStatusLbl = widget.NewLabel("Waiting for snapshots...")
-	d.fcChartBox = container.NewStack()
+
+	d.kpiFcModel = newKPICard("Selected Model", colTextPrimary)
+	d.kpiFcGrowth = newKPICard("Daily Growth", colAccent)
+	d.kpiFcFull = newKPICard("Estimated Full", colWarning)
+
+	d.fcChart = newForecastChart()
 	d.fcRecsBox = container.NewVBox()
 
-	cards := container.NewGridWithColumns(3,
-		metricCard("Selected Model", d.fcModelVal, d.fcStatusLbl, color.NRGBA{R: 191, G: 90, B: 242, A: 255}),
-		metricCard("Daily Growth", d.fcGrowthVal, widget.NewLabel("Pure Go ML"), color.NRGBA{R: 100, G: 210, B: 255, A: 255}),
-		metricCard("Days Until Full", d.fcFullVal, widget.NewLabel("Based on statfs"), color.NRGBA{R: 255, G: 159, B: 10, A: 255}),
+	kpis := container.NewGridWithColumns(3,
+		d.kpiFcModel.root,
+		d.kpiFcGrowth.root,
+		d.kpiFcFull.root,
 	)
 
-	chartCard := widget.NewCard("Historical Usage + 30-Day Go ML Forecast", "", d.fcChartBox)
-	recsCard := widget.NewCard("Recommendations", "", d.fcRecsBox)
+	rootRow := container.NewHBox(mutedLine("Indexed root:"), d.rootSelect)
+	chartCard := makeTitledCard("30-Day Growth Projection", "Real historical snapshots paired with Go ML trend forecast", d.fcChart)
+	recsCard := makeTitledCard("Insights & Recommendations", "", d.fcRecsBox)
 
-	return container.NewVScroll(container.NewVBox(
-		container.NewHBox(widget.NewLabel("Indexed Root:"), d.rootSelect),
-		cards,
-		chartCard,
-		recsCard,
-	))
+	return container.NewVScroll(container.NewVBox(rootRow, kpis, chartCard, recsCard))
 }
 
-func (d *desktopApp) buildAuditTab() fyne.CanvasObject {
-	d.auditBox = container.NewVBox(widget.NewLabel("No cleanup actions recorded yet."))
-	return container.NewVScroll(widget.NewCard("FreeDesktop XDG Trash & Immutable Audit Log", "", d.auditBox))
+func (d *desktopApp) buildAuditPage() fyne.CanvasObject {
+	d.auditBox = container.NewVBox(mutedLine("No cleanup actions logged yet."))
+	return container.NewVScroll(makeTitledCard(
+		"FreeDesktop XDG Trash & Audit History",
+		"Entries are preserved permanently; restored items remain visible with status RESTORED",
+		d.auditBox,
+	))
 }
 
 func (d *desktopApp) confirmAction(sel map[int64]bool, mode string) {
@@ -500,10 +675,10 @@ func (d *desktopApp) confirmAction(sel map[int64]bool, mode string) {
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	title := "Move to XDG Trash"
-	msg := fmt.Sprintf("Move %d selected file(s) to FreeDesktop Trash?", len(ids))
+	msg := fmt.Sprintf("Move %d selected file(s) to Trash? You can restore them from Trash & Audit.", len(ids))
 	if mode == "permanent" {
 		title = "Permanently Delete Files"
-		msg = fmt.Sprintf("PERMANENTLY delete %d file(s)? This cannot be undone.", len(ids))
+		msg = fmt.Sprintf("Permanently delete %d file(s)? This cannot be undone.", len(ids))
 	}
 	dialog.ShowConfirm(title, msg, func(ok bool) {
 		if !ok {
@@ -521,7 +696,7 @@ func (d *desktopApp) confirmAction(sel map[int64]bool, mode string) {
 					delete(sel, id)
 				}
 				d.mu.Unlock()
-				dialog.ShowInformation("Done", fmt.Sprintf("Processed %d file(s), freed %s.", resp.ProcessedCount, fmtBytes(resp.FreedBytes)), d.win)
+				dialog.ShowInformation("Action Complete", fmt.Sprintf("Processed %d file(s), freed %s.", resp.ProcessedCount, fmtBytes(resp.FreedBytes)), d.win)
 			})
 			d.refreshAll()
 		}()
@@ -532,12 +707,18 @@ func (d *desktopApp) refreshAll() {
 	health, err := d.client.Health()
 	if err != nil {
 		fyne.Do(func() {
-			d.statusLabel.SetText("Daemon offline (" + filepath.Base(d.sockPath) + ")")
+			d.statusDot.FillColor = colWarning
+			d.statusDot.Refresh()
+			d.statusText.Text = "Daemon offline"
+			d.statusText.Refresh()
 		})
 		return
 	}
 	fyne.Do(func() {
-		d.statusLabel.SetText(fmt.Sprintf("Connected (UDS v%s)", health.Version))
+		d.statusDot.FillColor = colSuccess
+		d.statusDot.Refresh()
+		d.statusText.Text = fmt.Sprintf("Connected • v%s", health.Version)
+		d.statusText.Refresh()
 	})
 
 	d.loadRoots()
@@ -570,48 +751,83 @@ func (d *desktopApp) loadAnalysis() {
 	snaps, _ := d.client.Snapshots(rep.Root, 30)
 
 	fyne.Do(func() {
-		if rep.Disk != nil {
-			d.dashDiskText.SetText(fmt.Sprintf("%s — %.1f%% used (%s / %s)", rep.Disk.Path, rep.Disk.UsedPercent, fmtBytes(int64(rep.Disk.UsedBytes)), fmtBytes(int64(rep.Disk.TotalBytes))))
-			d.dashDiskBar.SetValue(rep.Disk.UsedPercent / 100.0)
+		if rep.Disk != nil && rep.Disk.TotalBytes > 0 {
+			d.dashDiskMeta.Text = fmt.Sprintf("%s  •  %.1f%% used  (%s of %s)", rep.Disk.Path, rep.Disk.UsedPercent, fmtBytes(int64(rep.Disk.UsedBytes)), fmtBytes(int64(rep.Disk.TotalBytes)))
+			d.dashDiskMeta.Refresh()
+
+			var dupBytes, staleBytes, sysBytes float64
+			if rep.Stats != nil {
+				dupBytes = float64(rep.Stats.TotalWastedBytes)
+				staleBytes = float64(rep.Stats.TotalStaleBytes)
+				for _, c := range rep.Stats.Categories {
+					if c.Category == "system_protected" {
+						sysBytes += float64(c.TotalBytes)
+					}
+				}
+			}
+			used := float64(rep.Disk.UsedBytes)
+			otherUsed := used - dupBytes - staleBytes - sysBytes
+			if otherUsed < 0 {
+				otherUsed = 0
+			}
+			segs := []barSegment{
+				{"Used Data", otherUsed, colAccent},
+				{"Duplicates", dupBytes, colDuplicate},
+				{"Stale", staleBytes, colWarning},
+				{"System", sysBytes, colSystem},
+			}
+			d.dashDiskBar.SetData(float64(rep.Disk.TotalBytes), segs)
+
+			d.dashDiskLegend.RemoveAll()
+			d.dashDiskLegend.Add(makeLegendItem(colAccent, "Used", fmtBytes(int64(used))))
+			d.dashDiskLegend.Add(makeLegendItem(colDuplicate, "Duplicates", fmtBytes(int64(dupBytes))))
+			d.dashDiskLegend.Add(makeLegendItem(colWarning, "Stale", fmtBytes(int64(staleBytes))))
+			d.dashDiskLegend.Add(makeLegendItem(colTrackEmpty, "Free", fmtBytes(int64(rep.Disk.FreeBytes))))
+			d.dashDiskLegend.Refresh()
 		}
+
 		if rep.Stats != nil {
-			d.dashTotalVal.SetText(fmtBytes(rep.Stats.TotalBytes))
-			d.dashTotalSub.SetText(fmt.Sprintf("%d files indexed", rep.Stats.TotalFiles))
-			d.dashDupVal.SetText(fmtBytes(rep.Stats.TotalWastedBytes))
-			d.dashDupSub.SetText(fmt.Sprintf("%d groups (%d files)", rep.Stats.TotalDuplicates, rep.Stats.TotalDuplicateFiles))
-			d.dashStaleVal.SetText(fmtBytes(rep.Stats.TotalStaleBytes))
-			d.dashStaleSub.SetText(fmt.Sprintf("%d files (30+ days)", rep.Stats.TotalStaleFiles))
-			d.dashReclVal.SetText(fmtBytes(rep.Stats.TotalWastedBytes + rep.Stats.TotalStaleBytes))
+			d.kpiTotal.set(fmtBytes(rep.Stats.TotalBytes), fmt.Sprintf("%d files indexed", rep.Stats.TotalFiles))
+			d.kpiDup.set(fmtBytes(rep.Stats.TotalWastedBytes), fmt.Sprintf("%d groups • %d files", rep.Stats.TotalDuplicates, rep.Stats.TotalDuplicateFiles))
+			d.kpiStale.set(fmtBytes(rep.Stats.TotalStaleBytes), fmt.Sprintf("%d files (30+ days)", rep.Stats.TotalStaleFiles))
+			d.kpiReclaim.set(fmtBytes(rep.Stats.TotalWastedBytes+rep.Stats.TotalStaleBytes), "Safe cleanup potential")
+
+			d.navItems["duplicates"].SetBadge(fmt.Sprintf("%d", rep.Stats.TotalDuplicates))
+			d.navItems["stale"].SetBadge(fmt.Sprintf("%d", rep.Stats.TotalStaleFiles))
 
 			d.dashCatBox.RemoveAll()
 			if len(rep.Stats.Categories) == 0 {
-				d.dashCatBox.Add(widget.NewLabel("No categories yet."))
+				d.dashCatBox.Add(mutedLine("No categories indexed yet."))
 			}
 			for _, c := range rep.Stats.Categories {
-				frac := 0.0
-				if rep.Stats.TotalBytes > 0 {
-					frac = float64(c.TotalBytes) / float64(rep.Stats.TotalBytes)
-				}
-				pb := widget.NewProgressBar()
-				pb.SetValue(frac)
-				d.dashCatBox.Add(container.NewVBox(
-					widget.NewLabel(fmt.Sprintf("%s — %s (%d files)", c.Category, fmtBytes(c.TotalBytes), c.TotalFiles)),
-					pb,
-				))
+				bar := newSegmentedBar()
+				bar.SetData(float64(rep.Stats.TotalBytes), []barSegment{
+					{c.Category, float64(c.TotalBytes), categoryColor(c.Category)},
+				})
+				rowHead := container.NewHBox(
+					makeLegendItem(categoryColor(c.Category), humanCategory(c.Category), ""),
+					layout.NewSpacer(),
+					mutedLine(fmt.Sprintf("%s  (%d)", fmtBytes(c.TotalBytes), c.TotalFiles)),
+				)
+				d.dashCatBox.Add(container.NewVBox(rowHead, bar))
 			}
 			d.dashCatBox.Refresh()
 		}
 
-		// Recommendations (Dashboard + Forecast)
 		renderRecs := func(box *fyne.Container) {
 			box.RemoveAll()
 			if len(rep.Recommendations) == 0 {
-				box.Add(widget.NewLabel("No active cleanup warnings."))
+				box.Add(mutedLine("No active warnings or cleanup suggestions."))
 			}
 			for _, r := range rep.Recommendations {
-				lbl := widget.NewLabel(fmt.Sprintf("[%s] %s\n%s", strings.ToUpper(r.Severity), r.Title, r.Message))
-				lbl.Wrapping = fyne.TextWrapWord
-				box.Add(lbl)
+				sevCol, sevBg := severityColors(r.Severity)
+				title := canvas.NewText(r.Title, colTextPrimary)
+				title.TextSize = 13
+				title.TextStyle = fyne.TextStyle{Bold: true}
+				msg := widget.NewLabel(r.Message)
+				msg.Wrapping = fyne.TextWrapWord
+				head := container.NewHBox(makePill(strings.ToUpper(r.Severity), sevCol, sevBg), title)
+				box.Add(container.NewVBox(head, msg))
 				box.Add(widget.NewSeparator())
 			}
 			box.Refresh()
@@ -619,95 +835,22 @@ func (d *desktopApp) loadAnalysis() {
 		renderRecs(d.dashRecBox)
 		renderRecs(d.fcRecsBox)
 
-		// Forecast cards & chart
 		fc := rep.Forecast
 		if fc.Status == "ready" {
-			d.fcModelVal.SetText(fc.Model)
-			d.fcGrowthVal.SetText(fmtBytes(int64(fc.DailyGrowthBytes)) + "/day")
-			d.fcStatusLbl.SetText(fmt.Sprintf("MAE %s • MAPE %.1f%%", fmtBytes(int64(fc.MAEBytes)), fc.MAPEPercent))
+			d.kpiFcModel.set(fc.Model, fmt.Sprintf("MAE %s • MAPE %.1f%%", fmtBytes(int64(fc.MAEBytes)), fc.MAPEPercent))
+			d.kpiFcGrowth.set(fmtBytes(int64(fc.DailyGrowthBytes))+"/day", fmt.Sprintf("%d snapshots used", fc.SnapshotsUsed))
 		} else {
-			d.fcModelVal.SetText("Warming Up")
-			d.fcGrowthVal.SetText("--")
-			d.fcStatusLbl.SetText(fc.Message)
+			d.kpiFcModel.set("Warming Up", fmt.Sprintf("%d / %d snapshots", fc.SnapshotsUsed, fc.SnapshotsRequired))
+			d.kpiFcGrowth.set("—", "Collect more daily scans")
 		}
 		if rep.Capacity != nil && rep.Capacity.DaysUntil100Percent != nil {
-			d.fcFullVal.SetText(fmt.Sprintf("%.0f days", *rep.Capacity.DaysUntil100Percent))
+			d.kpiFcFull.set(fmt.Sprintf("%.0f days", *rep.Capacity.DaysUntil100Percent), "Projected 100% capacity")
 		} else {
-			d.fcFullVal.SetText("> 30d / N/A")
+			d.kpiFcFull.set("Healthy", "Not projected full soon")
 		}
 
-		d.fcChartBox.RemoveAll()
-		d.fcChartBox.Add(buildForecastChart(snaps, fc.ForecastPoints))
-		d.fcChartBox.Refresh()
+		d.fcChart.SetData(snaps, fc.ForecastPoints)
 	})
-}
-
-func buildForecastChart(history []ScanSnapshot, forecast []ForecastPoint) fyne.CanvasObject {
-	const width, height, pad = float32(760), float32(200), float32(20)
-	bg := canvas.NewRectangle(color.NRGBA{R: 20, G: 23, B: 29, A: 255})
-	bg.CornerRadius = 6
-	bg.Resize(fyne.NewSize(width, height))
-	bg.Move(fyne.NewPos(0, 0))
-	bg.SetMinSize(fyne.NewSize(width, height))
-
-	if len(history) == 0 && len(forecast) == 0 {
-		return container.NewStack(bg, container.NewCenter(widget.NewLabel("Run multiple scans on the same directory to render a growth chart.")))
-	}
-
-	type pt struct {
-		val        float64
-		isForecast bool
-	}
-	var pts []pt
-	for _, s := range history {
-		pts = append(pts, pt{val: float64(s.TotalBytes), isForecast: false})
-	}
-	for _, p := range forecast {
-		pts = append(pts, pt{val: p.PredictedBytes, isForecast: true})
-	}
-
-	minV, maxV := pts[0].val, pts[0].val
-	for _, p := range pts {
-		if p.val < minV {
-			minV = p.val
-		}
-		if p.val > maxV {
-			maxV = p.val
-		}
-	}
-	if maxV <= minV {
-		maxV = minV + 1
-	}
-
-	objects := []fyne.CanvasObject{bg}
-	n := len(pts)
-	toXY := func(i int, v float64) (float32, float32) {
-		x := pad
-		if n > 1 {
-			x = pad + (float32(i)/float32(n-1))*(width-2*pad)
-		}
-		yNorm := float32((v - minV) / (maxV - minV))
-		y := height - pad - yNorm*(height-2*pad)
-		return x, y
-	}
-
-	for i := 1; i < n; i++ {
-		x1, y1 := toXY(i-1, pts[i-1].val)
-		x2, y2 := toXY(i, pts[i].val)
-		col := color.NRGBA{R: 100, G: 210, B: 255, A: 255}
-		if pts[i].isForecast {
-			col = color.NRGBA{R: 191, G: 90, B: 242, A: 255}
-		}
-		line := canvas.NewLine(col)
-		line.StrokeWidth = 2.5
-		line.Position1 = fyne.NewPos(x1, y1)
-		line.Position2 = fyne.NewPos(x2, y2)
-		objects = append(objects, line)
-	}
-	canvasArea := container.NewStack(bg, container.NewWithoutLayout(objects[1:]...))
-	legend := widget.NewLabel(fmt.Sprintf("Range: %s  →  %s   (Blue: History, Purple: Go ML Forecast)", fmtBytes(int64(minV)), fmtBytes(int64(maxV))))
-	legend.Importance = widget.LowImportance
-	return container.NewVBox(canvasArea, legend)
 }
 
 func (d *desktopApp) loadDuplicates() {
@@ -715,36 +858,44 @@ func (d *desktopApp) loadDuplicates() {
 	if err != nil {
 		return
 	}
+	d.mu.Lock()
+	d.lastDupRep = rep
+	d.mu.Unlock()
 	d.dupTotalPg = rep.TotalPages
 	if d.dupTotalPg < 1 {
 		d.dupTotalPg = 1
 	}
 
 	fyne.Do(func() {
-		d.dupSummaryLbl.SetText(fmt.Sprintf("%d groups  •  %d files  •  %s wasted", rep.TotalGroups, rep.TotalDuplicateFiles, fmtBytes(rep.TotalWastedBytes)))
-		d.dupPageLbl.SetText(fmt.Sprintf("%d / %d", d.dupPage, d.dupTotalPg))
+		d.dupSummaryLbl.Text = fmt.Sprintf("%d groups  •  %d redundant files  •  %s wasted", rep.TotalGroups, rep.TotalDuplicateFiles, fmtBytes(rep.TotalWastedBytes))
+		d.dupSummaryLbl.Refresh()
+		d.dupPageLbl.Text = fmt.Sprintf("Page %d of %d", d.dupPage, d.dupTotalPg)
+		d.dupPageLbl.Refresh()
 		d.dupListBox.RemoveAll()
 		if len(rep.Groups) == 0 {
-			d.dupListBox.Add(widget.NewLabel("No duplicate files found."))
+			d.dupListBox.Add(container.NewPadded(mutedLine("No duplicate files found.")))
 			d.dupListBox.Refresh()
 			return
 		}
 		for _, g := range rep.Groups {
 			short := g.ContentHash
 			if len(short) > 12 {
-				short = short[:12] + "..."
+				short = short[:12] + "…"
 			}
 			header := fmt.Sprintf("SHA-256 %s  •  %d copies  •  %s wasted", short, g.DuplicateCount, fmtBytes(g.WastedBytes))
 			rows := container.NewVBox()
 			for idx, f := range g.Files {
 				file := f
-				tag := "Duplicate"
+				tag := "COPY"
+				tagCol, tagBg := colWarning, color.NRGBA{R: 0xd9, G: 0xa4, B: 0x41, A: 0x28}
 				if file.IsHardlink {
-					tag = "Hardlink (0 B)"
+					tag = "HARDLINK"
+					tagCol, tagBg = colDuplicate, color.NRGBA{R: 0x8f, G: 0x83, B: 0xd8, A: 0x28}
 				} else if idx == 0 {
-					tag = "Original (keep)"
+					tag = "ORIGINAL"
+					tagCol, tagBg = colSuccess, color.NRGBA{R: 0x57, G: 0xc2, B: 0x7d, A: 0x28}
 				}
-				cb := widget.NewCheck(fmt.Sprintf("[%s] %s (%s)", tag, file.Path, fmtBytes(file.Size)), func(on bool) {
+				cb := widget.NewCheck(file.Path, func(on bool) {
 					d.mu.Lock()
 					if on {
 						d.dupSelected[file.ID] = true
@@ -759,9 +910,11 @@ func (d *desktopApp) loadDuplicates() {
 				if file.Category == "system_protected" {
 					cb.Disable()
 				}
-				rows.Add(cb)
+				sizeTxt := canvas.NewText(fmtBytes(file.Size), colTextSecondary)
+				sizeTxt.TextSize = 12
+				rows.Add(container.NewBorder(nil, nil, makePill(tag, tagCol, tagBg), sizeTxt, cb))
 			}
-			d.dupListBox.Add(widget.NewCard(header, "", rows))
+			d.dupListBox.Add(makeTitledCard(header, "", rows))
 		}
 		d.dupListBox.Refresh()
 	})
@@ -772,23 +925,28 @@ func (d *desktopApp) loadStale() {
 	if err != nil {
 		return
 	}
+	d.mu.Lock()
+	d.lastStaleRep = rep
+	d.mu.Unlock()
 	d.staleTotalPg = rep.TotalPages
 	if d.staleTotalPg < 1 {
 		d.staleTotalPg = 1
 	}
 
 	fyne.Do(func() {
-		d.staleSummaryLbl.SetText(fmt.Sprintf("%d stale files (%d+ days)  •  %s", rep.TotalFiles, d.staleDays, fmtBytes(rep.TotalBytes)))
-		d.stalePageLbl.SetText(fmt.Sprintf("%d / %d", d.stalePage, d.staleTotalPg))
+		d.staleSummaryLbl.Text = fmt.Sprintf("%d stale files (%d+ days)  •  %s total", rep.TotalFiles, d.staleDays, fmtBytes(rep.TotalBytes))
+		d.staleSummaryLbl.Refresh()
+		d.stalePageLbl.Text = fmt.Sprintf("Page %d of %d", d.stalePage, d.staleTotalPg)
+		d.stalePageLbl.Refresh()
 		d.staleListBox.RemoveAll()
 		if len(rep.Files) == 0 {
-			d.staleListBox.Add(widget.NewLabel("No stale files matching threshold."))
+			d.staleListBox.Add(container.NewPadded(mutedLine("No stale files match this threshold.")))
 			d.staleListBox.Refresh()
 			return
 		}
 		for _, f := range rep.Files {
 			file := f
-			cb := widget.NewCheck(fmt.Sprintf("[%.2f | %s] %s (%s)", file.StalenessScore, file.Category, file.Path, fmtBytes(file.Size)), func(on bool) {
+			cb := widget.NewCheck(file.Path, func(on bool) {
 				d.mu.Lock()
 				if on {
 					d.staleSelect[file.ID] = true
@@ -803,7 +961,15 @@ func (d *desktopApp) loadStale() {
 			if file.Category == "system_protected" {
 				cb.Disable()
 			}
-			d.staleListBox.Add(cb)
+			scorePill := makePill(fmt.Sprintf("%.2f", file.StalenessScore), colTextPrimary, color.NRGBA{R: 0x3b, G: 0x3b, B: 0x3b, A: 0xff})
+			catCol := categoryColor(file.Category)
+			catPill := makePill(strings.ToUpper(humanCategory(file.Category)), catCol, color.NRGBA{R: catCol.R, G: catCol.G, B: catCol.B, A: 0x26})
+			sizeTxt := canvas.NewText(fmtBytes(file.Size), colTextSecondary)
+			sizeTxt.TextSize = 12
+
+			row := container.NewBorder(nil, nil, container.NewHBox(scorePill, catPill), sizeTxt, cb)
+			d.staleListBox.Add(row)
+			d.staleListBox.Add(widget.NewSeparator())
 		}
 		d.staleListBox.Refresh()
 	})
@@ -817,13 +983,21 @@ func (d *desktopApp) loadSnapshots() {
 	fyne.Do(func() {
 		d.snapBox.RemoveAll()
 		if len(snaps) == 0 {
-			d.snapBox.Add(widget.NewLabel("No snapshots recorded yet."))
+			d.snapBox.Add(mutedLine("No snapshots recorded yet."))
 			d.snapBox.Refresh()
 			return
 		}
 		for i := len(snaps) - 1; i >= 0; i-- {
 			s := snaps[i]
-			d.snapBox.Add(widget.NewLabel(fmt.Sprintf("#%d  %s  •  %s  •  %d files  (%s)", s.ID, s.ScannedAt.Format("2006-01-02 15:04"), s.RootPath, s.TotalFiles, fmtBytes(s.TotalBytes))))
+			row := container.NewHBox(
+				makePill(fmt.Sprintf("#%d", s.ID), colTextSecondary, color.NRGBA{R: 0x36, G: 0x36, B: 0x36, A: 0xff}),
+				canvas.NewText(s.ScannedAt.Format("2006-01-02 15:04"), colTextSecondary),
+				widget.NewLabel(s.RootPath),
+				layout.NewSpacer(),
+				canvas.NewText(fmt.Sprintf("%d files  •  %s", s.TotalFiles, fmtBytes(s.TotalBytes)), colTextPrimary),
+			)
+			d.snapBox.Add(row)
+			d.snapBox.Add(widget.NewSeparator())
 		}
 		d.snapBox.Refresh()
 	})
@@ -835,39 +1009,98 @@ func (d *desktopApp) loadAudit() {
 		return
 	}
 	fyne.Do(func() {
+		d.navItems["audit"].SetBadge(fmt.Sprintf("%d", len(logs)))
 		d.auditBox.RemoveAll()
 		if len(logs) == 0 {
-			d.auditBox.Add(widget.NewLabel("No cleanup actions logged yet."))
+			d.auditBox.Add(mutedLine("No cleanup actions recorded yet."))
 			d.auditBox.Refresh()
 			return
 		}
 		for _, l := range logs {
 			entry := l
-			row := container.NewBorder(
-				nil, nil, nil,
-				func() fyne.CanvasObject {
-					if entry.ActionMode == "trash" && entry.Status != "restored" {
-						return widget.NewButton("Restore", func() {
-							go func() {
-								if err := d.client.RestoreAction(entry.ID); err != nil {
-									fyne.Do(func() { dialog.ShowError(err, d.win) })
-									return
-								}
-								d.refreshAll()
-							}()
-						})
-					}
-					lbl := widget.NewLabel(strings.ToUpper(entry.Status))
-					lbl.Importance = widget.LowImportance
-					return lbl
-				}(),
-				widget.NewLabel(fmt.Sprintf("#%d [%s] %s (%s) — %s", entry.ID, strings.ToUpper(entry.ActionMode), entry.FilePath, fmtBytes(entry.FileSize), entry.PerformedAt.Format("2006-01-02 15:04"))),
+			modeCol, modeBg := colWarning, color.NRGBA{R: 0xd9, G: 0xa4, B: 0x41, A: 0x26}
+			if entry.ActionMode == "permanent" {
+				modeCol, modeBg = colDanger, color.NRGBA{R: 0xd9, G: 0x5c, B: 0x5c, A: 0x26}
+			}
+			var right fyne.CanvasObject
+			if entry.ActionMode == "trash" && entry.Status != "restored" {
+				right = widget.NewButton("Restore", func() {
+					go func() {
+						if err := d.client.RestoreAction(entry.ID); err != nil {
+							fyne.Do(func() { dialog.ShowError(err, d.win) })
+							return
+						}
+						d.refreshAll()
+					}()
+				})
+			} else {
+				right = makePill(strings.ToUpper(entry.Status), colTextSecondary, color.NRGBA{R: 0x36, G: 0x36, B: 0x36, A: 0xff})
+			}
+			left := container.NewHBox(
+				makePill(fmt.Sprintf("#%d", entry.ID), colTextSecondary, color.NRGBA{R: 0x36, G: 0x36, B: 0x36, A: 0xff}),
+				makePill(strings.ToUpper(entry.ActionMode), modeCol, modeBg),
 			)
-			d.auditBox.Add(row)
+			meta := canvas.NewText(fmt.Sprintf("%s  •  %s", fmtBytes(entry.FileSize), entry.PerformedAt.Format("2006-01-02 15:04")), colTextSecondary)
+			meta.TextSize = 11.5
+			mid := container.NewVBox(widget.NewLabel(entry.FilePath), meta)
+			d.auditBox.Add(container.NewBorder(nil, nil, left, container.NewCenter(right), mid))
 			d.auditBox.Add(widget.NewSeparator())
 		}
 		d.auditBox.Refresh()
 	})
+}
+
+func mutedLine(text string) fyne.CanvasObject {
+	t := canvas.NewText(text, colTextSecondary)
+	t.TextSize = 12
+	return t
+}
+
+func categoryColor(cat string) color.NRGBA {
+	switch cat {
+	case "user":
+		return colAccent
+	case "system_protected":
+		return colSystem
+	case "system_log", "system_cache", "temp":
+		return colWarning
+	case "crash_dump":
+		return colDanger
+	default:
+		return colTextMuted
+	}
+}
+
+func humanCategory(cat string) string {
+	switch cat {
+	case "user":
+		return "User"
+	case "system_protected":
+		return "Protected"
+	case "system_log":
+		return "Logs"
+	case "system_cache":
+		return "Cache"
+	case "temp":
+		return "Temp"
+	case "crash_dump":
+		return "Crash Dumps"
+	default:
+		return cat
+	}
+}
+
+func severityColors(sev string) (fg, bg color.NRGBA) {
+	switch sev {
+	case "critical":
+		return colDanger, color.NRGBA{R: 0xd9, G: 0x5c, B: 0x5c, A: 0x26}
+	case "high", "warning":
+		return colWarning, color.NRGBA{R: 0xd9, G: 0xa4, B: 0x41, A: 0x26}
+	case "medium":
+		return colDuplicate, color.NRGBA{R: 0x8f, G: 0x83, B: 0xd8, A: 0x26}
+	default:
+		return colAccent, colAccentSoft
+	}
 }
 
 func fmtBytes(b int64) string {

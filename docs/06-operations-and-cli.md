@@ -1,203 +1,106 @@
 # 06 — Operations & CLI Reference
 
-This document provides instructions on building, running, testing, and troubleshooting the Dentry core and its HTTP REST API service.
+Instructions for building, running, testing, and integrating Dentry on Linux.
 
 ---
 
-## 1. Building the Go Core
+## 1. Build & Launch
 
-### Prerequisites
-- Go 1.21+ (Installed: Go 1.25)
-- GCC compiler (for SQLite CGO compilation)
-
-### Build Command
+### Quickstart (Recommended)
 ```bash
-cd /home/blazex/Documents/git/dentry/go-core
+./start.sh
+```
+Builds any missing binaries, starts `go-core/bin/dentry serve` on `$XDG_RUNTIME_DIR/dentry.sock`, and launches `desktop/bin/dentry-desktop`.
+
+### Manual Build
+```bash
+# 1. Go Core daemon & CLI
+cd go-core
+go vet ./...
+go test -count=1 ./...
 go build -o bin/dentry cmd/storage-optimizer/main.go
+
+# 2. Fyne v2 native desktop UI
+# (-tags wayland is used when libXxf86vm-devel is not installed)
+cd ../desktop
+go vet -tags wayland ./...
+go build -tags wayland -o bin/dentry-desktop .
 ```
 
-The compiled binary will be placed at `go-core/bin/storage-optimizer`.
+### Launch Options
+```bash
+# Desktop UI (auto-starts daemon if socket is not already running)
+./desktop/bin/dentry-desktop
+
+# Jump directly into scanning a folder
+./desktop/bin/dentry-desktop --scan ~/Downloads
+
+# Custom socket path
+./desktop/bin/dentry-desktop --socket /tmp/dentry-custom.sock
+```
+
+### File-Manager Context Menu Hooks
+```bash
+./integrations/install-hooks.sh
+```
+Installs:
+- App menu entry (`~/.local/share/applications/dentry.desktop`)
+- GNOME Files / Nautilus script (`Scan with Dentry`)
+- KDE Dolphin service menu (`Scan with Dentry`)
+- Prints the one-line XFCE Thunar Custom Action (`dentry-desktop --scan %f`)
 
 ---
 
-## 2. CLI Command Reference
-
-### 2.1 Running the HTTP REST API Server (`serve` / `api`)
-Starts the high-performance local HTTP server on `127.0.0.1:8080` (or custom port). Unblocks GUI frontend and Sahil's Python forecasting microservice.
+## 2. Daemon & Unix Socket Debugging
 
 ```bash
-# Start API server on default port 8080
-./bin/dentry serve
+# Start daemon over Unix socket (default, mode 0600)
+./go-core/bin/dentry serve
 
-# Start API server on custom port 8085 with custom database
-./bin/dentry serve --port 8085 --db ../data/optimizer.db
-```
+# Opt-in TCP listener for local debugging only
+./go-core/bin/dentry serve --tcp 127.0.0.1:8080
 
-#### API Curl Quick Reference:
-```bash
-# Health check
-curl -s http://127.0.0.1:8080/api/v1/health | jq .
-
-# High-level storage stats & category breakdowns
-curl -s http://127.0.0.1:8080/api/v1/stats | jq .
-
-# Trigger background directory scan
-curl -s -X POST http://127.0.0.1:8080/api/v1/scan \
+# Query Unix socket directly with curl
+SOCK="${XDG_RUNTIME_DIR:-/tmp}/dentry.sock"
+curl --unix-socket "$SOCK" http://dentry/api/v1/health | jq .
+curl --unix-socket "$SOCK" http://dentry/api/v1/stats | jq .
+curl --unix-socket "$SOCK" "http://dentry/api/v1/analysis?days=30" | jq .
+curl --unix-socket "$SOCK" -X POST http://dentry/api/v1/scan \
   -H "Content-Type: application/json" \
-  -d '{"path": "/home/user/projects", "workers": 8}' | jq .
-
-# Poll scan status
-curl -s http://127.0.0.1:8080/api/v1/scan/status | jq .
-
-# Duplicate file groups & reclaimable space
-curl -s http://127.0.0.1:8080/api/v1/files/duplicates | jq .
-
-# Stale files untouched for 60+ days
-curl -s "http://127.0.0.1:8080/api/v1/files/stale?days=60&limit=50" | jq .
-
-# Historical scan snapshots
-curl -s "http://127.0.0.1:8080/api/v1/snapshots?limit=20" | jq .
+  -d '{"path": "/home/user/Documents", "workers": 12}' | jq .
 ```
 
 ---
 
-### 2.2 Scanning a Directory Tree (`scan`)
-Recursively traverses filesystem paths using bounded worker pools, extracts Linux Inode/mtime/atime stats, classifies system vs user assets, and prunes records for deleted files.
+## 3. Standalone CLI Reference (`go-core/bin/dentry`)
 
-```bash
-# Scan a directory with default worker count (runtime.NumCPU)
-./bin/dentry scan /path/to/directory
+| Command | Example | Notes |
+| :--- | :--- | :--- |
+| `serve` / `api` | `dentry serve [--socket path] [--tcp addr]` | Starts HTTP-over-UDS daemon |
+| `scan <path>` | `dentry scan ~/Documents --workers 12` | Concurrent scan, prune, score, dedup, snapshot |
+| `duplicates` | `dentry duplicates [--full] [--workers N]` | Multi-pass dedup report (`--full` forces rehash) |
+| `stale` | `dentry stale --days 60 --min-score 0.05 --limit 50` | Ranked inactive/junk files |
+| `forecast` | `dentry forecast --root ~/Documents --days 30` | Pure-Go ML growth forecast |
+| `analysis` | `dentry analysis --root ~/Documents --days 365` | `statfs` usage + forecast + recommendations |
+| `snapshots` | `dentry snapshots --limit 20` | Latest snapshots chronologically |
+| `delete` | `dentry delete --ids 101,102 --mode trash` | `trash` (XDG) or `permanent` |
+| `restore` | `dentry restore --id 1` | Restores trashed file, marks log `restored` |
+| `actions` | `dentry actions --limit 50` | Immutable audit log |
 
-# Scan with 16 workers and a custom SQLite database location
-./bin/dentry scan /home/user/projects --workers 16 --db ../data/optimizer.db
+Common flags: `--db <path>` (default `data/optimizer.db`), `--schema <path>` (default `shared/schema.sql`).
 
-# Incremental scan (automatically purges deleted files and updates modified ones)
-./bin/dentry scan /home/blazex/Documents/git/seat-allocation-sys
-```
-
-#### Real-World Benchmark Performance:
-```text
-==> Initializing SQLite Database: ../data/optimizer.db
-==> Starting Concurrent Scan: /home/blazex/Documents/git/seat-allocation-sys (Workers: 12)
-
-=== Scan & Incremental Sync Completed ===
-• Root Directory:   /home/blazex/Documents/git/seat-allocation-sys
-• Files Indexed:    109,041
-• Dirs Traversed:   12,607
-• Total Size:       1.43 GB (1530769555 bytes)
-• Permission Skips: 0
-• Time Elapsed:     4.004s
-• Throughput:       27,230.5 files/sec | 364.57 MB/sec
-• Snapshot ID:      #11 (recorded for Python forecasting)
-```
+> **Upgrading from older scans**: Re-run `dentry scan <dir>` on previously indexed folders so the anchored `ClassifyPath` fix clears old false-positive `system_protected` rows under `/home/`.
 
 ---
 
-### 2.3 Finding Duplicate Files (`duplicates`)
-Executes an I/O-optimized two-pass deduplication algorithm (Size Bucketing $\rightarrow$ Streaming SHA-256 in 64 KB buffers):
+## 4. Testing & SQLite Inspection
 
 ```bash
-./bin/dentry duplicates
+# Run all Go unit tests (action, api, db, dedup, ml, scanner, stale)
+cd go-core && go test -v -count=1 ./...
 
-# Force full re-hashing of candidate files
-./bin/dentry duplicates --full
-```
-
----
-
-### 2.4 Ranking Stale & Unused Files (`stale`)
-Ranks inactive files based on exponential age decay, access/modification dynamics, and system path heuristic weights:
-
-```bash
-# Find files untouched for 60+ days
-./bin/dentry stale --days 60
-
-# Inspect top 100 stale candidates with a minimum score of 0.40
-./bin/dentry stale --days 30 --min-score 0.40 --limit 100
-```
-
----
-
-### 2.5 Time-Series Snapshots (`snapshots`)
-Displays historical scan snapshots recorded across scan runs:
-
-```bash
-./bin/dentry snapshots
-```
-
----
-
-### 2.6 Executing Safe File Cleanup (`delete`)
-Executes user-confirmed cleanup actions with strict pre-mutation safety gating (category protection, path blocks, disk inode verification):
-
-```bash
-# Move files to FreeDesktop.org OS Native Trash (Default & Recommended)
-./bin/dentry delete --ids 104,105 --mode trash
-
-# Permanently destroy files (logs audit record before os.Remove)
-./bin/dentry delete --ids 106 --mode permanent
-```
-
----
-
-### 2.7 Restoring Trashed Files (`restore`)
-Restores a previously trashed file back to its original filesystem path and re-indexes it into SQLite:
-
-```bash
-# Restore file associated with Action Log #1
-./bin/dentry restore --id 1
-```
-
----
-
-### 2.8 Viewing Cleanup Audit History (`actions`)
-Displays an immutable audit log of all cleanup operations performed by the engine:
-
-```bash
-./bin/dentry actions
-./bin/dentry actions --limit 50
-```
-
----
-
-## 3. SQLite Direct Inspection
-
-You can inspect the database directly using the `sqlite3` CLI:
-
-```bash
-# Inspect top 10 largest files
-sqlite3 data/optimizer.db "SELECT id, path, size, category FROM files ORDER BY size DESC LIMIT 10;"
-
-# Count files by category
+# Quick SQLite inspection
 sqlite3 data/optimizer.db "SELECT category, COUNT(*), SUM(size) FROM files GROUP BY category;"
-
-# Inspect cleanup audit logs
-sqlite3 data/optimizer.db "SELECT id, file_path, action_mode, trashed_to_path, file_size, datetime(performed_at, 'unixepoch') FROM actions_log;"
-
-# Inspect historical snapshots
-sqlite3 data/optimizer.db "SELECT id, datetime(scanned_at, 'unixepoch'), root_path, total_files, total_bytes FROM scan_snapshots;"
+sqlite3 data/optimizer.db "SELECT id, file_path, action_mode, status, datetime(performed_at, 'unixepoch') FROM actions_log ORDER BY id DESC LIMIT 20;"
+sqlite3 data/optimizer.db "SELECT id, datetime(scanned_at, 'unixepoch'), root_path, total_files, total_bytes FROM scan_snapshots ORDER BY scanned_at DESC LIMIT 20;"
 ```
-
----
-
-## 4. GUI Desktop & Web Operations (Phase 7)
-
-### 4.1 Running the Built-in Web Dashboard
-The Go core binary embeds the production GUI and serves it over HTTP:
-```bash
-./bin/dentry serve --port 8080
-```
-Open **`http://127.0.0.1:8080/`** in any web browser.
-
-### 4.2 Running the Native Desktop Application (Wails v2)
-To launch the native Linux desktop window:
-```bash
-# Launch pre-compiled native desktop binary:
-./gui/build/bin/dentry-gui
-
-# Or run live development mode with hot reload:
-cd gui && wails dev
-```
-
-
-
